@@ -6,7 +6,7 @@
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/peaksecurity/lookout.git"
+    "url": "git+https://github.com/peaksecurity/lookout.git"
   },
   "homepage": "https://peaksecurity.us",
   "keywords": [
