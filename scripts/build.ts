@@ -46,4 +46,4 @@ if (tsgo.exitCode !== 0) {
   process.exit(tsgo.exitCode ?? 1);
 }
 
-console.log(`Built @peaksecurity/lookout (${result.outputs.length} JS artifacts + declarations)`);
+console.log(`Built @peaksec/lookout (${result.outputs.length} JS artifacts + declarations)`);

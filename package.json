@@ -1,5 +1,5 @@
 {
-  "name": "@peaksecurity/lookout",
+  "name": "@peaksec/lookout",
   "version": "0.1.0",
   "description": "Zero-dependency edge defense SDK for Lookout by Peak Security — drop-in protection against autonomous AI pentest agents",
   "license": "MIT",

@@ -1,5 +1,5 @@
 /**
- * Wire protocol types for @peaksecurity/lookout.
+ * Wire protocol types for @peaksec/lookout.
  */
 
 export interface LookoutTransport {

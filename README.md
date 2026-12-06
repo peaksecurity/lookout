@@ -20,7 +20,7 @@
 ## Quickstart
 
 ```bash
-npm install @peaksecurity/lookout
+npm install @peaksec/lookout
 ```
 
 Drop `lookout(...)` into your app in three lines:
@@ -28,7 +28,7 @@ Drop `lookout(...)` into your app in three lines:
 ### Cloudflare Workers
 
 ```ts
-import { lookout } from "@peaksecurity/lookout/cloudflare";
+import { lookout } from "@peaksec/lookout/cloudflare";
 
 export default {
   fetch: lookout(
@@ -41,7 +41,7 @@ export default {
 ### Next.js (`middleware.ts`)
 
 ```ts
-import { lookout } from "@peaksecurity/lookout/next";
+import { lookout } from "@peaksec/lookout/next";
 
 export const middleware = lookout({
   apiKey: process.env.LOOKOUT_API_KEY!,
@@ -53,24 +53,24 @@ export const middleware = lookout({
 
 ```ts
 // Express / Connect
-import { lookout } from "@peaksecurity/lookout/express";
+import { lookout } from "@peaksec/lookout/express";
 app.use(lookout({ apiKey: process.env.LOOKOUT_API_KEY! }));
 
 // Fastify
-import { lookout } from "@peaksecurity/lookout/fastify";
+import { lookout } from "@peaksec/lookout/fastify";
 app.register(lookout({ apiKey: process.env.LOOKOUT_API_KEY! }));
 
 // Hono
-import { lookout } from "@peaksecurity/lookout/hono";
+import { lookout } from "@peaksec/lookout/hono";
 app.use("*", lookout({ apiKey: process.env.LOOKOUT_API_KEY! }));
 
 // Node http
 import { createServer } from "node:http";
-import { lookout } from "@peaksecurity/lookout/node";
+import { lookout } from "@peaksec/lookout/node";
 createServer(lookout({ apiKey: process.env.LOOKOUT_API_KEY! }, handler)).listen(3000);
 
 // Generic Fetch / Bun / Deno
-import { lookout } from "@peaksecurity/lookout/fetch";
+import { lookout } from "@peaksec/lookout/fetch";
 export default { fetch: lookout({ apiKey: process.env.LOOKOUT_API_KEY! }, handler) };
 ```
 
@@ -86,7 +86,7 @@ Lookout sits in front of your routes as lightweight middleware backed by Peak Se
 
 ```mermaid
 flowchart LR
-  Visitor["Visitor or AI Agent"] --> SDK["@peaksecurity/lookout"]
+  Visitor["Visitor or AI Agent"] --> SDK["@peaksec/lookout"]
   SDK -- "Static assets (0 ms)" --> Origin["Your App"]
   SDK -- "Sanitized metadata (<5 ms fast path)" --> Edge["Lookout Edge"]
   Edge -- "Allow" --> Origin
