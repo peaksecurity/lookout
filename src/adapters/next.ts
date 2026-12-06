@@ -41,7 +41,7 @@ function defaultPeerIp(request: Request): string | undefined {
  *
  * ```ts
  * // middleware.ts
- * import { lookout } from "@peak/lookout/next";
+ * import { lookout } from "@peaksecurity/lookout/next";
  * export const middleware = lookout({ apiKey: process.env.LOOKOUT_API_KEY! });
  * ```
  */
