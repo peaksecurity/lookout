@@ -29,6 +29,8 @@ const allowedWireHeaders = [
   "sec-ch-ua-platform",
   "x-forwarded-proto",
   "x-forwarded-host",
+  "x-host",
+  "forwarded",
   "x-original-url",
   "x-rewrite-url",
   "x-custom-ip-authorization",

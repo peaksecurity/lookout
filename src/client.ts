@@ -146,6 +146,7 @@ function isInspectableBody(request: Request, maxBytes: number): boolean {
     contentType.includes("json") ||
     contentType.includes("x-www-form-urlencoded") ||
     contentType.includes("graphql") ||
+    contentType.includes("xml") ||
     contentType.includes("text/plain");
   if (!inspectable) return false;
   const rawLen = request.headers.get("content-length");
