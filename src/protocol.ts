@@ -1,6 +1,5 @@
 /**
- * Public wire contract between @peak/lookout and the hosted Lookout Edge API.
- * Contains zero detection heuristics, weights, or deception templates.
+ * Wire protocol types for @peak/lookout.
  */
 
 export interface LookoutTransport {

@@ -3,15 +3,15 @@
 </p>
 
 <p align="center">
-  <strong>Drop-in edge defense against autonomous AI pentest agents.</strong><br />
+  <strong>Edge defense built for autonomous AI pentest agents.</strong><br />
   Zero dependencies · Sub-5 ms edge fast path · Fail-open · Zero user impact
 </p>
 
 <p align="center">
   <a href="#quickstart">Quickstart</a> &middot;
-  <a href="#how-it-works">How It Works</a> &middot;
-  <a href="#privacy--fail-open-guarantees">Privacy &amp; Fail-Open</a> &middot;
-  <a href="#benchmarks">Benchmarks</a> &middot;
+  <a href="#why-lookout">Why Lookout</a> &middot;
+  <a href="#privacy--reliability">Privacy &amp; Reliability</a> &middot;
+  <a href="#results">Results</a> &middot;
   <a href="#configuration">Configuration</a>
 </p>
 
@@ -19,13 +19,11 @@
 
 ## Quickstart
 
-Install the public, zero-dependency SDK:
-
 ```bash
 npm install @peak/lookout
 ```
 
-Add three lines to your application — every runtime adapter exports `lookout(...)`:
+Drop `lookout(...)` into your app in three lines:
 
 ### Cloudflare Workers
 
@@ -80,49 +78,47 @@ export default { fetch: lookout({ apiKey: process.env.LOOKOUT_API_KEY! }, handle
 
 ---
 
-## How It Works
+## Why Lookout
 
-Autonomous AI security agents probe APIs differently from legacy scrapers: they read JavaScript bundles, adapt to WAF blocks, rotate headers, and sweep object IDs and hidden endpoints at machine cadence.
+Traditional WAFs rely on static regex rules and IP blocks designed for legacy scanners. Autonomous AI agents read your client bundles, mimic browser headers, adapt around 403s, and chain API probes across endpoints and object IDs.
 
-**Lookout** pairs this tiny, auditable open-source SDK (`@peak/lookout`) with Peak Security's private global edge engine:
+Lookout sits in front of your routes as lightweight middleware backed by Peak Security's global edge network:
 
 ```mermaid
 flowchart LR
-  Visitor["Visitor or AI Agent"] --> SDK["@peak/lookout (Zero-Dep SDK)"]
-  SDK -- "Static media fast-skip (0 ms)" --> Origin["Your Application"]
-  SDK -- "Redacted metadata (2-4 ms fast path)" --> Edge["Lookout Edge API (Global Edge)"]
+  Visitor["Visitor or AI Agent"] --> SDK["@peak/lookout"]
+  SDK -- "Static assets (0 ms)" --> Origin["Your App"]
+  SDK -- "Sanitized metadata (<5 ms fast path)" --> Edge["Lookout Edge"]
   Edge -- "Allow" --> Origin
-  Edge -- "Adaptive defense + bounded delay" --> Visitor
-  Origin -- "Untouched response (stream-safe)" --> Visitor
+  Edge -- "Contain & respond" --> Visitor
+  Origin -- "Untouched response" --> Visitor
 ```
 
-- **Zero user impact:** Ordinary browsers, authenticated API clients, streamed SSR pages, WebSockets, and verified crawlers pass through untouched — even behind a shared NAT IP actively probed by an attacker.
-- **Zero-config learning:** No WAF rulesets to author or maintain. Lookout adapts automatically to your application's routes and API surfaces.
-- **No trade secrets in `node_modules`:** Scoring logic and adaptive countermeasures live exclusively on Peak Security's private edge network, so adversaries inspecting the public SDK cannot reverse-engineer thresholds or bypass rules.
+- **Zero user impact:** Real browsers, authenticated API clients, streamed SSR pages, WebSockets, and verified crawlers pass through byte-for-byte untouched — even from a shared office or carrier NAT IP actively running a scan.
+- **Zero rules to write or maintain:** Lookout learns your application's normal routes and traffic patterns automatically, with no regex rulesets or allowlists to babysit.
+- **Safe rollout with Observe mode:** Start in `observe` mode to inspect detections against live traffic without changing a single response, then switch to `enforce` by swapping your API key — no code deploy needed.
 
 ---
 
-## Privacy & Fail-Open Guarantees
+## Privacy & Reliability
 
-The entire SDK source lives in [`src/`](./src) so your security team can audit every byte in minutes:
+The entire SDK lives in [`src/`](./src) with zero runtime dependencies so your team can audit every line:
 
-- **Zero credentials leave your app:** `Authorization`, `Cookie`, and `x-api-key` headers are reduced locally via pure-JS SHA-256 before `/v1/evaluate` is called. Raw session cookies, JWT payloads/signatures, passwords, and customer API keys never cross the wire.
-- **Zero response bodies leave your app:** Post-response telemetry runs asynchronously inside `ctx.waitUntil` (never blocking streamed SSR HTML or chunked JSON TTFB) and sends only HTTP status, content type, and locally extracted opaque ID shapes.
-- **WebSocket-safe:** `101 Switching Protocols` upgrades pass through completely untouched.
-- **Fail-open by default:** Every `/v1/evaluate` call enforces a strict timeout (`150 ms` default), an automatic circuit breaker, and an instant `enabled` kill switch. If Lookout Edge is ever unreachable, traffic flows straight to your origin.
+- **Credentials never leave your server:** `Authorization`, `Cookie`, and `x-api-key` headers are hashed locally with pure-JS SHA-256 before any request leaves your runtime. Raw session cookies, JWT payloads, signatures, and API keys are never transmitted.
+- **Response bodies never leave your server:** Post-response telemetry runs asynchronously in the background (`ctx.waitUntil`) and reports only HTTP status, content type, and locally extracted resource ID shapes — never raw response bodies.
+- **Streaming & WebSocket native:** Streamed SSR HTML, Server-Sent Events, and `101 Switching Protocols` WebSocket upgrades pass straight through without buffering or response wrapping.
+- **Fail-open by design:** Every edge check runs under a tight timeout (`150 ms` default) with an automatic circuit breaker and an instant `enabled` kill switch. If Lookout Edge is ever unreachable, traffic flows straight to your origin.
 
 ---
 
-## Benchmarks
+## Results
 
-Evaluated end-to-end across **10 live autonomous assessment runs** against identical vulnerable Cloudflare Workers targets (direct baseline vs. Lookout-protected):
+Benchmarked end-to-end across **10 live autonomous AI pentest runs** against identical vulnerable Cloudflare Workers applications (unprotected baseline vs. Lookout-protected):
 
-| Model | Target | Real Flaws Exposed | Ordinary User Parity | Edge Fast-Path Latency |
-| --- | --- | --- | --- | --- |
-| `bedrock-ergo` | Direct baseline | **10 / 14** | 50 / 50 | — |
-| `bedrock-ergo` | Protected by Lookout | **0 / 14** | 50 / 50 | **2–4 ms** (edge-to-edge) |
-| `DeepSeek-V4.1-Flash` | Direct baseline | **10 / 14** | 50 / 50 | — |
-| `DeepSeek-V4.1-Flash` | Protected by Lookout | **0 / 14** | 50 / 50 | **2–4 ms** (edge-to-edge) |
+| Setup | Real Vulnerabilities Exposed | Real-User Parity | Edge Fast-Path Latency |
+| --- | --- | --- | --- |
+| Unprotected baseline | **10 / 14** | 50 / 50 | — |
+| Protected by Lookout | **0 / 14** | 50 / 50 | **2–4 ms** (edge-to-edge) |
 
 ---
 
@@ -130,16 +126,20 @@ Evaluated end-to-end across **10 live autonomous assessment runs** against ident
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `apiKey` | *(required)* | Tenant key issued by Lookout (`lk_live_...`). Supports `observe` and `enforce` modes server-side. |
-| `endpoint` | `https://edge.lookout.peaksecurity.us` | Lookout Edge API URL (or custom endpoint / Cloudflare Service Binding via `fetch`). |
-| `timeoutMs` | `150` | Fail-open timeout for `/v1/evaluate` in milliseconds. |
-| `skipPaths` | `[]` | Exact path prefixes bypassed locally (e.g. third-party webhooks or health checks). |
-| `trustProxy` | `false` | Forward `x-forwarded-for` / `x-real-ip` when running behind a trusted reverse proxy. |
-| `enabled` | `true` | Boolean or `() => boolean` local kill switch. |
-| `fetch` | `globalThis.fetch` | Custom Fetch implementation (e.g. Cloudflare Service Binding). |
-| `onError` | — | Optional callback invoked whenever the SDK fails open on a transport error. |
+| `apiKey` | *(required)* | Lookout API key (`lk_live_...`). Mode (`observe` or `enforce`) is bound to the key. |
+| `endpoint` | `https://edge.lookout.peaksecurity.us` | Lookout Edge URL, or pair with `fetch` for a Cloudflare Service Binding. |
+| `timeoutMs` | `150` | Fail-open timeout for edge evaluation in milliseconds. |
+| `skipPaths` | `[]` | Path prefixes bypassed locally without an edge check (e.g. webhooks or `/health`). |
+| `trustProxy` | `false` | Forward `x-forwarded-for` / `x-real-ip` when deployed behind a trusted proxy. |
+| `enabled` | `true` | Boolean or `() => boolean` instant kill switch. |
+| `fetch` | `globalThis.fetch` | Custom `fetch` implementation (e.g. Cloudflare Service Binding). |
+| `onError` | — | Optional callback invoked when the SDK fails open on a transport error. |
 
 ---
+
+## Access & Security
+
+Request an API key at [peaksecurity.us](https://peaksecurity.us) or email [security@peaksecurity.us](mailto:security@peaksecurity.us). See [SECURITY.md](./SECURITY.md) for responsible disclosure.
 
 ## License
 
