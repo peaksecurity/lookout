@@ -8,6 +8,7 @@ import type { LookoutRequestMeta, LookoutTransport } from "../protocol";
 export interface CloudflareBotManagement {
   readonly score?: number | undefined;
   readonly verifiedBot?: boolean | undefined;
+  readonly corporateProxy?: boolean | undefined;
   readonly ja4?: string | undefined;
 }
 
@@ -50,6 +51,10 @@ function extractCloudflareTransport(
     typeof cf.botManagement?.verifiedBot === "boolean"
       ? cf.botManagement.verifiedBot
       : undefined;
+  const corporateProxy =
+    typeof cf.botManagement?.corporateProxy === "boolean"
+      ? cf.botManagement.corporateProxy
+      : undefined;
   const ja4 = typeof cf.botManagement?.ja4 === "string" ? cf.botManagement.ja4 : undefined;
 
   if (
@@ -58,11 +63,12 @@ function extractCloudflareTransport(
     asn === undefined &&
     botScore === undefined &&
     verifiedBot === undefined &&
+    corporateProxy === undefined &&
     ja4 === undefined
   ) {
     return undefined;
   }
-  return { httpProtocol, tlsVersion, asn, botScore, verifiedBot, ja4 };
+  return { httpProtocol, tlsVersion, asn, botScore, verifiedBot, corporateProxy, ja4 };
 }
 
 /**

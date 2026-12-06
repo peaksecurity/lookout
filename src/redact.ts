@@ -9,6 +9,9 @@ const CONTINUITY_COOKIE = "_pk_bt";
 const staticMediaRe =
   /\.(?:css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot|avif|mp4|webm|wasm)$/i;
 
+const nonStaticPrefixRe =
+  /^\/(?:api|v[0-9]+|graphql|rest|rpc|mcp|auth|admin|account|profile|settings|users?|exports?|webhooks?)(?:\/|$)/i;
+
 /**
  * Allowlist of non-credential structural headers forwarded to Lookout Edge.
  * Any header outside this list is never transmitted.
@@ -19,6 +22,7 @@ const allowedWireHeaders = [
   "accept-language",
   "content-type",
   "content-length",
+  "content-disposition",
   "origin",
   "sec-fetch-mode",
   "sec-fetch-dest",
@@ -34,6 +38,11 @@ const allowedWireHeaders = [
   "x-original-url",
   "x-rewrite-url",
   "x-custom-ip-authorization",
+  "x-http-method-override",
+  "x-method-override",
+  "x-http-method",
+  "x-file-name",
+  "x-filename",
   "x-service-actor",
   "x-correlation-tenant",
   "x-lookout-assessor-token",
@@ -43,13 +52,14 @@ const allowedWireHeaders = [
 const proxyHeaders = ["x-forwarded-for", "x-real-ip"] as const;
 
 const opaqueIdRe =
-  /\b(?:(?:usr|user|org|tenant|inv|invoice|proj|project|doc|file|job|exp|ord|order|acct|cust|team|ws|wh)_[a-z0-9-]{1,48}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
+  /\b(?:(?:usr|user|org|tenant|inv|invoice|proj|project|doc|file|job|exp|ord|order|acct|cust|team|ws|wh|thr|thread|msg|tkt)_[a-z0-9-]{1,48}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
 
 export function isStaticMediaRequest(request: Request): boolean {
   if (request.method !== "GET" && request.method !== "HEAD") return false;
   try {
     const url = new URL(request.url);
     if (url.search) return false;
+    if (nonStaticPrefixRe.test(url.pathname)) return false;
     return staticMediaRe.test(url.pathname);
   } catch {
     return false;

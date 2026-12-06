@@ -8,6 +8,7 @@ export interface LookoutTransport {
   readonly asn?: number | undefined;
   readonly botScore?: number | undefined;
   readonly verifiedBot?: boolean | undefined;
+  readonly corporateProxy?: boolean | undefined;
   readonly ja4?: string | undefined;
 }
 
