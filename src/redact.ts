@@ -116,11 +116,67 @@ export function isStaticMediaRequest(request: Request): boolean {
   }
 }
 
+const JWT_PRINCIPAL_CLAIMS = ["sub", "user_id", "userId", "uid", "oid"] as const;
+
+/**
+ * Common non-authentication analytics, CDN, consent, and UI preference cookies
+ * excluded from the session fingerprint so routine client-side cookie updates
+ * do not rotate an active user's fingerprint or make anonymous visitors look
+ * authenticated.
+ */
+const nonSessionCookieRe =
+  /^(?:_ga(?:_.*)?|_gid|_gat(?:_.*)?|_gcl_.*|_fbp|_fbc|_tt_.*|_uetsid|_uetvid|_clck|_clsk|_hj.*|ph_.*|mp_.*|ajs_.*|amplitude_.*|_dd_s|fs_uid|intercom-.*|hubspotutk|__hs.*|_pin_unauth|_rdt_uuid|_scid|__cf_bm|cf_clearance|_cfuvid|optanon.*|cookieconsent|euconsent.*|__stripe_mid|__stripe_sid|theme|color[-_]scheme|locale|lang|tz|timezone|next_locale|i18next)$/i;
+
+function decodeBase64UrlUtf8(segment: string): string | undefined {
+  if (!segment || segment.length > 8_192) return undefined;
+  try {
+    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = normalized.length % 4;
+    const padded = pad === 0 ? normalized : normalized + "=".repeat(4 - pad);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractJwtPrincipalMaterial(payloadSegment: string): string | undefined {
+  const decoded = decodeBase64UrlUtf8(payloadSegment);
+  if (!decoded) return undefined;
+  try {
+    const parsed = JSON.parse(decoded) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const iss = typeof parsed.iss === "string" ? parsed.iss.trim() : "";
+    for (const key of JWT_PRINCIPAL_CLAIMS) {
+      const val = parsed[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        return `${iss}\0${key}=${val.trim()}`;
+      }
+      if (typeof val === "number" && Number.isFinite(val)) {
+        return `${iss}\0${key}=${val}`;
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 /**
  * Redacts the `Authorization` header locally before anything leaves the
- * customer's process. Raw bearer tokens, passwords, and API keys are never
- * sent to Lookout Edge. For JWT-shaped tokens, only the unprivileged header
- * segment (before the first `.`) is preserved alongside a one-way digest.
+ * customer's process. Raw bearer tokens, JWT payloads, signatures, passwords,
+ * and API keys are never sent to Lookout Edge.
+ *
+ * For signed JWTs that carry a standard subject claim (`sub` or equivalent),
+ * the one-way digest is derived from the subject and issuer so short-lived
+ * access-token refreshes preserve a stable principal fingerprint without
+ * revealing any claim values.
  */
 function redactAuthorization(raw: string): string {
   const trimmed = raw.trim();
@@ -129,15 +185,25 @@ function redactAuthorization(raw: string): string {
     trimmed,
   );
   if (bearerMatch?.[1]) {
-    return `Bearer ${bearerMatch[1]}.redacted.${digest}`;
+    const headerSeg = bearerMatch[1];
+    const payloadSeg = bearerMatch[2] ?? "";
+    const sigSeg = bearerMatch[3] ?? "";
+    if (payloadSeg.length > 0 && sigSeg.length > 0) {
+      const principal = extractJwtPrincipalMaterial(payloadSeg);
+      if (principal) {
+        return `Bearer ${headerSeg}.sub.${sha256Hex(principal, 16)}`;
+      }
+    }
+    return `Bearer ${headerSeg}.redacted.${digest}`;
   }
   return `Redacted ${digest}`;
 }
 
 /**
  * Redacts customer session cookies locally. Only Lookout's optional `_pk_bt`
- * continuity token passes through; all customer cookies are collapsed into a
- * single one-way SHA-256 session fingerprint.
+ * continuity token passes through; application session cookies are collapsed
+ * into a single one-way SHA-256 fingerprint while common analytics, CDN, and
+ * UI preference cookies are ignored.
  */
 function redactCookie(raw: string): string | undefined {
   let continuity: string | undefined;
@@ -148,9 +214,12 @@ function redactCookie(raw: string): string | undefined {
     if (!trimmed) continue;
     if (trimmed.startsWith(`${CONTINUITY_COOKIE}=`)) {
       continuity = trimmed;
-    } else {
-      appPairs.push(trimmed);
+      continue;
     }
+    const eq = trimmed.indexOf("=");
+    const name = eq >= 0 ? trimmed.slice(0, eq).trim() : trimmed;
+    if (!name || nonSessionCookieRe.test(name)) continue;
+    appPairs.push(trimmed);
   }
 
   const out: string[] = [];
