@@ -6,8 +6,10 @@ export {
   type LookoutEvaluation,
 } from "./client";
 export type {
+  ClientCapabilities,
   EvaluateWireRequest,
   EvaluateWireResponse,
+  LeaseDirective,
   LookoutRequestMeta,
   LookoutTransport,
   ObserveDirective,

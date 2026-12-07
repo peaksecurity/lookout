@@ -107,7 +107,7 @@ The entire SDK lives in [`src/`](./src) with zero runtime dependencies so your t
 - **Credentials never leave your server:** `Authorization`, `Cookie`, and `x-api-key` headers are hashed locally with pure-JS SHA-256 before any request leaves your runtime. Raw session cookies, JWT payloads, signatures, and API keys are never transmitted.
 - **Response bodies never leave your server:** Post-response telemetry runs asynchronously in the background (`ctx.waitUntil`) and reports only HTTP status, content type, and locally extracted resource ID shapes — never raw response bodies.
 - **Streaming & WebSocket native:** Streamed SSR HTML, Server-Sent Events, and `101 Switching Protocols` WebSocket upgrades pass straight through without buffering or response wrapping.
-- **Fail-open by design:** Every edge check runs under a tight timeout (`150 ms` default) with an automatic circuit breaker and an instant `enabled` kill switch. If Lookout Edge is ever unreachable, traffic flows straight to your origin.
+- **Fail-open by design:** Every edge check runs under a tight timeout (`100 ms` default) with a brownout-aware circuit breaker (tripping on consecutive errors or elevated failure rates with single-probe recovery), short-TTL local fast-path leases for verified repeat reads, and an instant `enabled` kill switch. If Lookout Edge is ever unreachable, traffic flows straight to your origin.
 
 ---
 
@@ -128,8 +128,9 @@ Benchmarked end-to-end across **10 live autonomous AI pentest runs** against ide
 | --- | --- | --- |
 | `apiKey` | *(required)* | Lookout API key (`lk_live_...`). Mode (`observe` or `enforce`) is bound to the key. |
 | `endpoint` | `https://edge.lookout.peaksecurity.us` | Lookout Edge URL, or pair with `fetch` for a Cloudflare Service Binding. |
-| `timeoutMs` | `150` | Fail-open timeout for edge evaluation in milliseconds. |
-| `skipPaths` | `[]` | Path prefixes bypassed locally without an edge check (e.g. webhooks or `/health`). |
+| `timeoutMs` | `100` | Fail-open timeout for edge evaluation in milliseconds. |
+| `localCache` | `true` | Honor server-issued short-TTL local leases for verified clean reads (zero network hops; instantly evicted on error or flag). |
+| `skipPaths` | `[]` | Path prefixes bypassed locally without an edge check (e.g. webhooks or `/health`). Clean static media and CORS `OPTIONS` preflights are bypassed automatically. |
 | `trustProxy` | `false` | Forward `x-forwarded-for` / `x-real-ip` when deployed behind a trusted proxy. |
 | `enabled` | `true` | Boolean or `() => boolean` instant kill switch. |
 | `fetch` | `globalThis.fetch` | Custom `fetch` implementation (e.g. Cloudflare Service Binding). |

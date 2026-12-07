@@ -4,13 +4,33 @@ const CONTINUITY_COOKIE = "_pk_bt";
 
 /**
  * Pure static media/font/stylesheet extensions with no query string bypass the
- * remote call immediately so images, fonts, and CSS incur zero network hops.
+ * remote call immediately so images, fonts, audio/video, and CSS incur zero
+ * network hops.
  */
 const staticMediaRe =
-  /\.(?:css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot|avif|mp4|webm|wasm)$/i;
+  /\.(?:css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot|avif|mp4|webm|mp3|m4a|ogg|wav|mov|m4v|wasm|webmanifest|lottie)$/i;
 
 const nonStaticPrefixRe =
   /^\/(?:api|v[0-9]+|graphql|rest|rpc|mcp|auth|admin|account|profile|settings|users?|exports?|webhooks?)(?:\/|$)/i;
+
+/**
+ * Headers that always disqualify local fast-path leasing or CORS preflight
+ * bypasses so override, proxy-spoof, or assessor requests always reach Lookout Edge.
+ */
+const leaseDisqualifyingHeaders = [
+  "x-http-method-override",
+  "x-method-override",
+  "x-http-method",
+  "x-original-url",
+  "x-rewrite-url",
+  "x-forwarded-host",
+  "x-host",
+  "x-custom-ip-authorization",
+  "x-lookout-assessor-token",
+  "x-edge-assessor-token",
+] as const;
+
+const suspiciousPreflightPathRe = /\.\.|%2e|%00|\\/i;
 
 /**
  * Allowlist of non-credential structural headers forwarded to Lookout Edge.
@@ -53,6 +73,36 @@ const proxyHeaders = ["x-forwarded-for", "x-real-ip"] as const;
 
 const opaqueIdRe =
   /\b(?:(?:usr|user|org|tenant|inv|invoice|proj|project|doc|file|job|exp|ord|order|acct|cust|team|ws|wh|thr|thread|msg|tkt)_[a-z0-9-]{1,48}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
+
+export function hasLeaseDisqualifyingHeaders(headers: Headers): boolean {
+  for (const name of leaseDisqualifyingHeaders) {
+    if (headers.has(name)) return true;
+  }
+  return false;
+}
+
+/**
+ * Standard browser CORS preflights (`OPTIONS` with `Origin` and
+ * `Access-Control-Request-Method`) carry no auth/body and bypass Lookout
+ * locally with zero network hops. Non-CORS `OPTIONS` probes still reach the
+ * edge API.
+ */
+export function isCorsPreflightRequest(request: Request): boolean {
+  if (request.method !== "OPTIONS") return false;
+  if (
+    !request.headers.get("origin") ||
+    !request.headers.get("access-control-request-method")
+  ) {
+    return false;
+  }
+  if (hasLeaseDisqualifyingHeaders(request.headers)) return false;
+  try {
+    const url = new URL(request.url);
+    return !suspiciousPreflightPathRe.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
 
 export function isStaticMediaRequest(request: Request): boolean {
   if (request.method !== "GET" && request.method !== "HEAD") return false;

@@ -21,6 +21,13 @@ export interface LookoutRequestMeta {
   readonly waitUntil?: ((promise: Promise<unknown>) => void) | undefined;
 }
 
+export interface ClientCapabilities {
+  /** SDK supports conditional `reportOnError` / `reportOnIds` observation directives. */
+  readonly conditionalObserve?: boolean | undefined;
+  /** SDK supports server-issued short-TTL local fast-path leases and IP invalidation. */
+  readonly localLease?: boolean | undefined;
+}
+
 export interface EvaluateWireRequest {
   readonly v: 1;
   readonly method: string;
@@ -29,11 +36,25 @@ export interface EvaluateWireRequest {
   readonly peerIp?: string | undefined;
   readonly transport?: LookoutTransport | undefined;
   readonly body?: string | undefined;
+  readonly capabilities?: ClientCapabilities | undefined;
+}
+
+export interface LeaseDirective {
+  /** Seconds the SDK may allow matching clean GET/HEAD requests locally. */
+  readonly ttlSec: number;
+  /** Max local allows before re-validating with Lookout Edge. */
+  readonly maxHits: number;
+  /** Scope of the local lease: per-client IP + auth + route, or public route for non-hot IPs. */
+  readonly scope: "ip_route" | "public_route";
 }
 
 export interface ObserveDirective {
   /** When true, SDK reports post-response metadata asynchronously. */
   readonly report?: boolean | undefined;
+  /** When `report` is false, still report `/v1/observe` on 4xx/5xx upstream statuses. */
+  readonly reportOnError?: boolean | undefined;
+  /** When `report` is false, still report `/v1/observe` if opaque IDs are extracted. */
+  readonly reportOnIds?: boolean | undefined;
   /** When true, SDK extracts opaque ID shapes locally (never sending body text). */
   readonly extractIds?: boolean | undefined;
   /** Optional script trailer provided by the server for flagged JS fetches. */
@@ -50,6 +71,10 @@ export type EvaluateWireResponse =
       readonly decisionId: string;
       readonly action: "allow";
       readonly observe?: ObserveDirective | undefined;
+      /** Optional short-TTL local fast-path lease issued by Lookout Edge. */
+      readonly lease?: LeaseDirective | undefined;
+      /** When true, immediately evict all local leases for this client IP. */
+      readonly invalidatePeerIp?: boolean | undefined;
     }
   | {
       readonly v: 1;
