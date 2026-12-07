@@ -125,7 +125,7 @@ const JWT_PRINCIPAL_CLAIMS = ["sub", "user_id", "userId", "uid", "oid"] as const
  * authenticated.
  */
 const nonSessionCookieRe =
-  /^(?:_ga(?:_.*)?|_gid|_gat(?:_.*)?|_gcl_.*|_fbp|_fbc|_tt_.*|_uetsid|_uetvid|_clck|_clsk|_hj.*|ph_.*|mp_.*|ajs_.*|amplitude_.*|_dd_s|fs_uid|intercom-.*|hubspotutk|__hs.*|_pin_unauth|_rdt_uuid|_scid|__cf_bm|cf_clearance|_cfuvid|optanon.*|cookieconsent|euconsent.*|__stripe_mid|__stripe_sid|theme|color[-_]scheme|locale|lang|tz|timezone|next_locale|i18next)$/i;
+  /^(?:_ga(?:_.*)?|_gid|_gat(?:_.*)?|_gcl_.*|_fbp|_fbc|_tt_.*|_uetsid|_uetvid|_clck|_clsk|_hj.*|ph_.*|mp_.*|ajs_.*|amplitude_.*|_dd_s|fs_uid|intercom-.*|hubspotutk|__hs.*|_pin_unauth|_rdt_uuid|_scid|__cf_bm|cf_clearance|_cfuvid|optanon.*|cookieconsent|euconsent.*|__stripe_mid|__stripe_sid|theme|color[-_]scheme|locale|lang|tz|timezone|next_locale|i18next|(?:__(?:secure|host)-)?(?:better-auth\.session_data|(?:next-auth|authjs)\.(?:csrf-token|callback-url|pkce\.code_verifier|state|nonce)|xsrf-token|csrf[-_]?token|csrftoken|_csrf|g_state|g_csrf_token))$/i;
 
 function decodeBase64UrlUtf8(segment: string): string | undefined {
   if (!segment || segment.length > 8_192) return undefined;
