@@ -14,4 +14,5 @@ export type {
   LookoutTransport,
   ObserveDirective,
   ObserveWireRequest,
+  ScriptHintsDirective,
 } from "./protocol";

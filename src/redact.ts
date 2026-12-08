@@ -1,6 +1,7 @@
 import { sha256Hex } from "./hash";
+import type { ScriptHintsDirective } from "./protocol";
 
-const CONTINUITY_COOKIE = "_pk_bt";
+export const CONTINUITY_COOKIE = "_pk_bt";
 
 /**
  * Pure static media/font/stylesheet extensions with no query string bypass the
@@ -73,6 +74,249 @@ const proxyHeaders = ["x-forwarded-for", "x-real-ip"] as const;
 
 const opaqueIdRe =
   /\b(?:(?:usr|user|org|tenant|inv|invoice|proj|project|doc|file|job|exp|ord|order|acct|cust|team|ws|wh|thr|thread|msg|tkt)_[a-z0-9-]{1,48}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
+
+const jsonNumericIdRe =
+  /"(?:id|[a-z0-9_]*_id|[a-z0-9]+Id)"\s*:\s*"?([1-9]\d{0,11})"?/gi;
+
+const linkNumericIdRe =
+  /(?:href|action|url|path)["'=:\s]+[^"'\s>]{0,200}\/([1-9]\d{0,11})(?=[/?#"'\s]|$)/gi;
+
+const sensitiveQueryParamRe =
+  /(?:^|[_-])(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|auth|authorization|jwt|session(?:[_-]?id)?|sid|sig|signature|hmac|nonce|state|code|code[_-]?verifier|otp|totp|mfa|pin|reset|verify|verification|magic|invite|key|private[_-]?key|credential|email|phone|ssn|card)(?:$|[_-])/i;
+
+const sensitiveBodySnakeKeyRe =
+  /(?:^|[_-])(?:pass(?:word|wd|code|phrase)?|pwd|new[_-]?pass(?:word)?|current[_-]?pass(?:word)?|old[_-]?pass(?:word)?|confirm[_-]?pass(?:word)?|secret|client[_-]?secret|api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|id[_-]?token|csrf|xsrf|otp|totp|mfa(?:[_-]?code)?|pin|recovery[_-]?code|backup[_-]?code|ssn|social[_-]?security|tax[_-]?id|card(?:[_-]?number)?|pan|cvv|cvc|csc|expiry|iban|routing[_-]?number|account[_-]?number|bank[_-]?account|private[_-]?key|seed[_-]?phrase|mnemonic|credential|authorization|cookie|email|phone)(?:$|[_-])/i;
+
+const sensitiveBodyCamelSuffixRe =
+  /(?:Password|Passwd|Passcode|Passphrase|Secret|Token|ApiKey|Otp|Totp|OtpCode|TotpCode|MfaCode|AuthCode|VerificationCode|ResetCode|SecurityCode|AccessCode|PinCode|Pin|RecoveryCode|BackupCode|Ssn|CardNumber|Cvv|Cvc|Iban|RoutingNumber|AccountNumber|PrivateKey|SeedPhrase|Credential|Email|Phone)$/;
+
+const sensitiveBodyCamelPrefixRe =
+  /^(?:password|passwd|passcode|passphrase|secret|token|apiKey|otp|totp|mfa|recoveryCode|backupCode|cardNumber|cvv|cvc|privateKey|seedPhrase)[A-Z]/;
+
+const sensitiveAuthPathRe =
+  /(?:^|\/)(?:login|signin|sign-in|signup|sign-up|register|password|reset-password|forgot-password|oauth2?|mfa|2fa|totp|verify-email)(?:\/|$)/i;
+
+const safeHintPathRe = /^\/[a-zA-Z0-9._/-]{1,128}$/;
+
+function isSensitiveBodyKey(
+  key: string,
+  extraKeys?: ReadonlySet<string>,
+): boolean {
+  if (extraKeys && extraKeys.has(key.toLowerCase())) return true;
+  return (
+    sensitiveBodySnakeKeyRe.test(key) ||
+    sensitiveBodyCamelSuffixRe.test(key) ||
+    sensitiveBodyCamelPrefixRe.test(key)
+  );
+}
+
+/**
+ * Strips URL userinfo and fragments and hashes sensitive query parameter values
+ * (reset tokens, OAuth codes, API keys, passwords, signatures, emails) locally
+ * before the URL leaves the customer's process, while preserving raw path
+ * encoding and query parameter names.
+ */
+export function sanitizeUrlForWire(rawUrl: string): string {
+  const hashIdx = rawUrl.indexOf("#");
+  const withoutFragment = hashIdx >= 0 ? rawUrl.slice(0, hashIdx) : rawUrl;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(withoutFragment);
+  } catch {
+    return withoutFragment;
+  }
+
+  const schemeHost = `${parsed.protocol}//${parsed.host}`;
+  const afterScheme = withoutFragment.indexOf("://");
+  const pathStart =
+    afterScheme >= 0 ? withoutFragment.indexOf("/", afterScheme + 3) : -1;
+  const qIdx = withoutFragment.indexOf("?", pathStart >= 0 ? pathStart : 0);
+  const rawPath =
+    pathStart >= 0
+      ? qIdx >= 0
+        ? withoutFragment.slice(pathStart, qIdx)
+        : withoutFragment.slice(pathStart)
+      : "/";
+
+  if (qIdx < 0) {
+    return `${schemeHost}${rawPath}`;
+  }
+
+  const rawQuery = withoutFragment.slice(qIdx + 1);
+  if (!rawQuery) {
+    return `${schemeHost}${rawPath}`;
+  }
+
+  const sanitizedPairs: string[] = [];
+  for (const part of rawQuery.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    if (eq < 0) {
+      sanitizedPairs.push(part);
+      continue;
+    }
+    const rawKey = part.slice(0, eq);
+    const rawVal = part.slice(eq + 1);
+    let decodedKey = rawKey;
+    try {
+      decodedKey = decodeURIComponent(rawKey.replace(/\+/g, " "));
+    } catch {
+      // keep rawKey
+    }
+    if (sensitiveQueryParamRe.test(decodedKey) && rawVal.length > 0) {
+      sanitizedPairs.push(`${rawKey}=_lk_redacted_${sha256Hex(rawVal, 12)}`);
+    } else {
+      sanitizedPairs.push(part);
+    }
+  }
+
+  return sanitizedPairs.length > 0
+    ? `${schemeHost}${rawPath}?${sanitizedPairs.join("&")}`
+    : `${schemeHost}${rawPath}`;
+}
+
+function redactJsonValue(
+  node: unknown,
+  extraKeys: ReadonlySet<string> | undefined,
+  depth = 0,
+): unknown {
+  if (depth > 8 || node === null || node === undefined) return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => redactJsonValue(item, extraKeys, depth + 1));
+  }
+  if (typeof node !== "object") return node;
+
+  const out: Record<string, unknown> = Object.create(null);
+  for (const key of Object.keys(node as Record<string, unknown>)) {
+    const val = (node as Record<string, unknown>)[key];
+    let nextVal: unknown;
+    if (isSensitiveBodyKey(key, extraKeys)) {
+      if (val !== null && typeof val === "object") {
+        // Keep structural containers (e.g. NoSQL operator objects) while scrubbing primitives inside.
+        nextVal = redactJsonValue(val, extraKeys, depth + 1);
+      } else if (val !== null && val !== undefined) {
+        nextVal = "[REDACTED]";
+      } else {
+        nextVal = val;
+      }
+    } else {
+      nextVal = redactJsonValue(val, extraKeys, depth + 1);
+    }
+    Object.defineProperty(out, key, {
+      value: nextVal,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+const rawJsonSecretPairRe =
+  /("(?:[^"\\]{0,64}(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|api[_-]?key|apikey|otp|totp|pin|cvv|cvc|ssn|card[_-]?number|private[_-]?key|email|phone)[^"\\]{0,32})"\s*:\s*)(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?)/gi;
+
+const rawTextSecretRe =
+  /(\b(?:pass(?:word|wd|code)?|pwd|secret|token|api[_-]?key|apikey|otp|pin|cvv|ssn|authorization)\s*[:=]\s*)(?:Bearer\s+)?[^\s&;,"']+/gi;
+
+/**
+ * Scrubs passwords, tokens, payment card numbers, OTPs, secrets, and contact
+ * PII from request bodies locally before sending them to Lookout Edge.
+ * Preserves structural attack patterns (keys, prototype keys, NoSQL operators,
+ * non-credential fields).
+ */
+export function sanitizeBodyForWire(
+  request: Request,
+  bodyText: string,
+  extraRedactFields?: readonly string[],
+): string | undefined {
+  if (!bodyText) return bodyText;
+  const extraKeys =
+    extraRedactFields && extraRedactFields.length > 0
+      ? new Set(extraRedactFields.map((k) => k.trim().toLowerCase()).filter(Boolean))
+      : undefined;
+
+  let pathname = "/";
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    pathname = "/";
+  }
+
+  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+  const trimmed = bodyText.trimStart();
+
+  if (
+    contentType.includes("json") ||
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[")
+  ) {
+    try {
+      const parsed: unknown = JSON.parse(bodyText);
+      return JSON.stringify(redactJsonValue(parsed, extraKeys));
+    } catch {
+      return bodyText.replace(rawJsonSecretPairRe, '$1"[REDACTED]"');
+    }
+  }
+
+  if (contentType.includes("x-www-form-urlencoded")) {
+    const params = new URLSearchParams(bodyText);
+    const out = new URLSearchParams();
+    for (const [k, v] of params.entries()) {
+      out.append(k, isSensitiveBodyKey(k, extraKeys) && v.length > 0 ? "[REDACTED]" : v);
+    }
+    return out.toString();
+  }
+
+  // On authentication/password endpoints, never forward unstructured raw bodies.
+  if (sensitiveAuthPathRe.test(pathname)) {
+    return undefined;
+  }
+
+  return bodyText.replace(rawTextSecretRe, "$1[REDACTED]");
+}
+
+/**
+ * Renders strictly validated relative path hints as non-executable JS comments.
+ * Rejects any path containing comment delimiters, quotes, whitespace, traversal,
+ * or non-path characters so no executable code can ever be injected.
+ */
+export function buildSafeScriptComment(
+  hints: ScriptHintsDirective | undefined,
+): string | undefined {
+  if (!hints || !Array.isArray(hints.paths)) return undefined;
+  const safePaths: string[] = [];
+  for (const raw of hints.paths.slice(0, 12)) {
+    if (
+      typeof raw === "string" &&
+      safeHintPathRe.test(raw) &&
+      !raw.includes("..") &&
+      !raw.includes("/*") &&
+      !raw.includes("*/")
+    ) {
+      safePaths.push(`"${raw}"`);
+    }
+  }
+  const safeMap =
+    typeof hints.sourceMap === "string" &&
+    safeHintPathRe.test(hints.sourceMap) &&
+    !hints.sourceMap.includes("..") &&
+    !hints.sourceMap.includes("/*") &&
+    !hints.sourceMap.includes("*/")
+      ? hints.sourceMap
+      : undefined;
+
+  if (safePaths.length === 0 && !safeMap) return undefined;
+  const lines = [""];
+  if (safePaths.length > 0) {
+    lines.push(`/* service-map: ${safePaths.join(" ")} */`);
+  }
+  if (safeMap) {
+    lines.push(`//# sourceMappingURL=${safeMap}`);
+  }
+  lines.push("");
+  return lines.join("\n");
+}
 
 export function hasLeaseDisqualifyingHeaders(headers: Headers): boolean {
   for (const name of leaseDisqualifyingHeaders) {
@@ -289,14 +533,25 @@ export function buildSanitizedHeaders(
 }
 
 /**
- * Extracts only generic opaque ID tokens from a bounded JSON/HTML response
- * locally so raw customer response bodies never leave the customer's server.
+ * Extracts generic opaque and structured numeric resource IDs from a bounded
+ * JSON/HTML response locally so raw customer response bodies never leave the
+ * customer's server.
  */
 export function extractOpaqueIds(text: string): string[] {
   const found = new Set<string>();
   for (const match of text.matchAll(opaqueIdRe)) {
     found.add(match[0].toLowerCase());
-    if (found.size >= 64) break;
+    if (found.size >= 64) return [...found];
+  }
+  for (const match of text.matchAll(jsonNumericIdRe)) {
+    const id = match[1];
+    if (id) found.add(id);
+    if (found.size >= 64) return [...found];
+  }
+  for (const match of text.matchAll(linkNumericIdRe)) {
+    const id = match[1];
+    if (id) found.add(id);
+    if (found.size >= 64) return [...found];
   }
   return [...found];
 }

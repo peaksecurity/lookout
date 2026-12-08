@@ -26,6 +26,15 @@ export interface ClientCapabilities {
   readonly conditionalObserve?: boolean | undefined;
   /** SDK supports server-issued short-TTL local fast-path leases and IP invalidation. */
   readonly localLease?: boolean | undefined;
+  /** Opt-in: customer enabled non-executable comment hints on automated JS bundle fetches. */
+  readonly scriptHints?: boolean | undefined;
+}
+
+export interface ScriptHintsDirective {
+  /** Strictly path-only route hints rendered locally as a non-executable JS comment. */
+  readonly paths: readonly string[];
+  /** Optional relative sourceMap comment path rendered locally as `//# sourceMappingURL=...`. */
+  readonly sourceMap?: string | undefined;
 }
 
 export interface EvaluateWireRequest {
@@ -55,10 +64,10 @@ export interface ObserveDirective {
   readonly reportOnError?: boolean | undefined;
   /** When `report` is false, still report `/v1/observe` if opaque IDs are extracted. */
   readonly reportOnIds?: boolean | undefined;
-  /** When true, SDK extracts opaque ID shapes locally (never sending body text). */
+  /** When true, SDK extracts opaque/numeric resource ID shapes locally (never sending response body text). */
   readonly extractIds?: boolean | undefined;
-  /** Optional script trailer provided by the server for flagged JS fetches. */
-  readonly scriptSuffix?: string | undefined;
+  /** Optional validated route hints rendered locally as non-executable JS comments (only when opted in). */
+  readonly scriptHints?: ScriptHintsDirective | undefined;
   /** Optional Set-Cookie header value when browser continuity is enabled. */
   readonly setCookie?: string | undefined;
   /** Header names to strip before forwarding to the customer's application. */

@@ -8,11 +8,15 @@ import type {
   ObserveWireRequest,
 } from "./protocol";
 import {
+  buildSafeScriptComment,
   buildSanitizedHeaders,
+  CONTINUITY_COOKIE,
   extractOpaqueIds,
   hasLeaseDisqualifyingHeaders,
   isCorsPreflightRequest,
   isStaticMediaRequest,
+  sanitizeBodyForWire,
+  sanitizeUrlForWire,
 } from "./redact";
 
 export const DEFAULT_ENDPOINT = "https://edge.lookout.peaksecurity.us";
@@ -34,6 +38,19 @@ export interface LookoutConfig {
   readonly trustProxy?: boolean | undefined;
   /** Max request body bytes inspected on non-GET API calls. Default: 32768. */
   readonly maxInspectBodyBytes?: number | undefined;
+  /**
+   * Inspect sanitized non-GET JSON/form request bodies. Default: true.
+   * Passwords, tokens, payment card fields, OTPs, and contact PII are always
+   * scrubbed locally before transmission. Set `false` for zero request-body egress.
+   */
+  readonly inspectBodies?: boolean | undefined;
+  /** Optional extra JSON/form body field names to scrub locally before transmission. */
+  readonly redactBodyFields?: readonly string[] | undefined;
+  /**
+   * Opt-in: append non-executable validated route comments to `.js` bundles for
+   * flagged automated clients. Default: false (customer `.js` files are never altered).
+   */
+  readonly augmentScannerBundles?: boolean | undefined;
   /** Optional path prefixes to bypass locally without calling Lookout. */
   readonly skipPaths?: readonly string[] | undefined;
   /** Enable server-governed short-TTL local fast-path leases. Default: true. */
@@ -233,6 +250,9 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const cbCooldownMs = config.circuitBreakerCooldownMs ?? 15_000;
   const trustProxy = config.trustProxy ?? false;
   const maxInspectBodyBytes = config.maxInspectBodyBytes ?? 32_768;
+  const inspectBodiesEnabled = config.inspectBodies ?? true;
+  const redactBodyFields = config.redactBodyFields;
+  const augmentScannerBundles = config.augmentScannerBundles ?? false;
   const skipPaths = config.skipPaths ?? [];
   const localCacheEnabled = config.localCache ?? true;
   const fetchImpl = config.fetch ?? ((input, init) => fetch(input, init));
@@ -240,6 +260,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const capabilities: ClientCapabilities = {
     conditionalObserve: true,
     localLease: localCacheEnabled,
+    ...(augmentScannerBundles ? { scriptHints: true } : {}),
   };
 
   // Brownout-aware circuit breaker: trips on consecutive errors OR >=40% failure
@@ -496,22 +517,29 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       isHalfOpenProbe = true;
     }
 
-    let body = bodyText;
-    if (body === undefined && isInspectableBody(request, maxInspectBodyBytes)) {
-      try {
-        const clonedBody = request.clone().body;
-        if (clonedBody) {
-          body = await readStreamBounded(clonedBody, maxInspectBodyBytes, false);
+    let body: string | undefined;
+    if (inspectBodiesEnabled) {
+      let rawBody = bodyText;
+      if (rawBody === undefined && isInspectableBody(request, maxInspectBodyBytes)) {
+        try {
+          const clonedBody = request.clone().body;
+          if (clonedBody) {
+            rawBody = await readStreamBounded(clonedBody, maxInspectBodyBytes, false);
+          }
+        } catch {
+          rawBody = undefined;
         }
-      } catch {
-        body = undefined;
+      }
+      if (rawBody !== undefined) {
+        body = sanitizeBodyForWire(request, rawBody, redactBodyFields);
       }
     }
 
+    const sanitizedUrl = sanitizeUrlForWire(request.url);
     const payload: EvaluateWireRequest = {
       v: 1,
       method: request.method,
-      url: request.url,
+      url: sanitizedUrl,
       headers: sanitizedHeaders ?? buildSanitizedHeaders(request.headers, trustProxy),
       ...(peerIp ? { peerIp } : {}),
       ...(meta.transport ? { transport: meta.transport } : {}),
@@ -551,9 +579,29 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       if (delayMs > 0) {
         await sleep(delayMs, request.signal);
       }
+      const safeHeaders = new Headers();
+      for (const [k, v] of Object.entries(wire.headers ?? {})) {
+        const lower = k.toLowerCase();
+        if (lower === "set-cookie") continue;
+        safeHeaders.set(k, v);
+      }
+      safeHeaders.set("x-content-type-options", "nosniff");
+      const ct = (safeHeaders.get("content-type") ?? "").toLowerCase();
+      if (
+        ct.includes("javascript") ||
+        ct.includes("ecmascript") ||
+        ct.includes("svg")
+      ) {
+        safeHeaders.set("content-type", "text/plain; charset=utf-8");
+      } else if (ct.includes("html") || ct.includes("xml")) {
+        safeHeaders.set(
+          "content-security-policy",
+          "sandbox; default-src 'none'; script-src 'none'",
+        );
+      }
       const response = new Response(wire.body, {
         status: wire.status,
-        headers: wire.headers,
+        headers: safeHeaders,
       });
       return {
         action: "respond",
@@ -704,30 +752,36 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     }
 
     if (
-      directive?.scriptSuffix &&
+      augmentScannerBundles &&
+      directive?.scriptHints &&
       response.status === 200 &&
       (lowerCt.includes("javascript") || lowerCt.includes("ecmascript"))
     ) {
-      try {
-        const original = await response.text();
-        const headers = new Headers(response.headers);
-        headers.delete("content-length");
-        headers.delete("content-encoding");
-        headers.delete("etag");
-        headers.delete("last-modified");
-        headers.set("cache-control", "private, no-store");
-        return new Response(`${original}${directive.scriptSuffix}`, {
-          status: response.status,
-          statusText: response.statusText,
-          headers,
-        });
-      } catch {
-        return response;
+      const safeComment = buildSafeScriptComment(directive.scriptHints);
+      if (safeComment) {
+        try {
+          const original = await response.text();
+          const headers = new Headers(response.headers);
+          headers.delete("content-length");
+          headers.delete("content-encoding");
+          headers.delete("etag");
+          headers.delete("last-modified");
+          headers.set("cache-control", "private, no-store");
+          return new Response(`${original}${safeComment}`, {
+            status: response.status,
+            statusText: response.statusText,
+            headers,
+          });
+        } catch {
+          return response;
+        }
       }
     }
 
     if (
       directive?.setCookie &&
+      directive.setCookie.startsWith(`${CONTINUITY_COOKIE}=`) &&
+      !/[\r\n]/.test(directive.setCookie) &&
       response.status >= 200 &&
       response.status < 300 &&
       lowerCt.includes("text/html")

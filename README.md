@@ -104,8 +104,8 @@ flowchart LR
 
 The entire SDK lives in [`src/`](./src) with zero runtime dependencies so your team can audit every line:
 
-- **Credentials never leave your server:** `Authorization`, `Cookie`, and `x-api-key` headers are hashed locally with pure-JS SHA-256 before any request leaves your runtime. Raw session cookies, JWT payloads, signatures, and API keys are never transmitted.
-- **Response bodies never leave your server:** Post-response telemetry runs asynchronously in the background (`ctx.waitUntil`) and reports only HTTP status, content type, and locally extracted resource ID shapes — never raw response bodies.
+- **Credentials & PII never leave your server:** `Authorization`, `Cookie`, and `x-api-key` headers are hashed locally with pure-JS SHA-256; sensitive URL query parameters (`token`, `code`, `secret`, `password`, `sig`, `reset`, `otp`, `email`, etc.) and fragments are scrubbed locally; and passwords, secrets, tokens, OTPs, payment card fields, and contact PII inside JSON/form request bodies are replaced with `[REDACTED]` before leaving your runtime. Set `inspectBodies: false` for zero request-body egress.
+- **Response bodies & JS assets stay untouched:** Post-response telemetry runs asynchronously in the background (`ctx.waitUntil`) and reports only HTTP status, content type, and locally extracted resource ID shapes (UUIDs, prefixed IDs, and structured numeric IDs) — never raw response bodies. Customer `.js` files are never mutated by default (`augmentScannerBundles: false`), and even when opted in the SDK emits strictly validated non-executable comments only (never remote JS). Containment responses enforce `X-Content-Type-Options: nosniff`, strip `Set-Cookie`, and sandbox HTML responses (`Content-Security-Policy: sandbox; default-src 'none'; script-src 'none'`).
 - **Streaming & WebSocket native:** Streamed SSR HTML, Server-Sent Events, and `101 Switching Protocols` WebSocket upgrades pass straight through without buffering or response wrapping.
 - **Fail-open by design:** Every edge check runs under a tight timeout (`100 ms` default) with a brownout-aware circuit breaker (tripping on consecutive errors or elevated failure rates with single-probe recovery), short-TTL local fast-path leases for verified repeat reads, and an instant `enabled` kill switch. If Lookout Edge is ever unreachable, traffic flows straight to your origin.
 
@@ -129,6 +129,9 @@ Benchmarked end-to-end across **10 live autonomous AI pentest runs** against ide
 | `apiKey` | *(required)* | Lookout API key (`lk_live_...`). Mode (`observe` or `enforce`) is bound to the key. |
 | `endpoint` | `https://edge.lookout.peaksecurity.us` | Lookout Edge URL, or pair with `fetch` for a Cloudflare Service Binding. |
 | `timeoutMs` | `100` | Fail-open timeout for edge evaluation in milliseconds. |
+| `inspectBodies` | `true` | Inspect sanitized non-GET JSON/form bodies (passwords, tokens, cards, OTPs, and PII are always scrubbed locally). Set `false` for zero request-body egress. |
+| `redactBodyFields` | `[]` | Additional JSON/form request body field names to scrub locally alongside the built-in credential/PII list. |
+| `augmentScannerBundles` | `false` | Opt-in: append strictly validated non-executable route comments to `.js` bundles for flagged automated clients. Customer `.js` files are untouched when `false`. |
 | `localCache` | `true` | Honor server-issued short-TTL local leases for verified clean reads (zero network hops; instantly evicted on error or flag). |
 | `skipPaths` | `[]` | Path prefixes bypassed locally without an edge check (e.g. webhooks or `/health`). Clean static media and CORS `OPTIONS` preflights are bypassed automatically. |
 | `trustProxy` | `false` | Forward `x-forwarded-for` / `x-real-ip` when deployed behind a trusted proxy. |
