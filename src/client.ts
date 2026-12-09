@@ -1,11 +1,24 @@
+import {
+  authKeyFromSanitizedHeaders,
+  createLocalGateState,
+  isCleanBrowserWithFetchMeta,
+  isCleanPublicBrowserHeaders,
+  normalizeLocalPath,
+  screenAndExtractBody,
+  screenHeadersAndQuery,
+} from "./gate";
+import { sha256Hex } from "./hash";
 import type {
   ClientCapabilities,
   EvaluateWireRequest,
   EvaluateWireResponse,
   LeaseDirective,
+  LocalIdHint,
   LookoutRequestMeta,
   ObserveDirective,
   ObserveWireRequest,
+  SyncWireRequest,
+  SyncWireResponse,
 } from "./protocol";
 import {
   buildSafeScriptComment,
@@ -53,7 +66,7 @@ export interface LookoutConfig {
   readonly augmentScannerBundles?: boolean | undefined;
   /** Optional path prefixes to bypass locally without calling Lookout. */
   readonly skipPaths?: readonly string[] | undefined;
-  /** Enable server-governed short-TTL local fast-path leases. Default: true. */
+  /** Enable server-governed local fast-path leases and template caching. Default: true. */
   readonly localCache?: boolean | undefined;
   /** Instant local kill switch. Set `false` or return `false` to pass all traffic through. */
   readonly enabled?: boolean | (() => boolean) | undefined;
@@ -71,6 +84,8 @@ export interface LookoutEvaluation {
   readonly response?: Response | undefined;
   readonly leased?: boolean | undefined;
   readonly leaseKey?: string | undefined;
+  readonly extractLocalIds?: boolean | undefined;
+  readonly localAuthKey?: string | undefined;
 }
 
 export interface LookoutClient {
@@ -111,6 +126,8 @@ const CB_WINDOW_SIZE = 20;
 const CB_MIN_SAMPLES = 10;
 const CB_ERROR_RATE_THRESHOLD = 0.4;
 const CB_WINDOW_IDLE_RESET_MS = 30_000;
+const SYNC_INTERVAL_MS = 60_000;
+const DEFAULT_STRIP_HEADERS = ["x-lookout-assessor-token", "x-edge-assessor-token"] as const;
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -244,6 +261,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const endpoint = (config.endpoint ?? DEFAULT_ENDPOINT).replace(/\/+$/, "");
   const evaluateUrl = `${endpoint}/v1/evaluate`;
   const observeUrl = `${endpoint}/v1/observe`;
+  const syncUrl = `${endpoint}/v1/sync`;
   const timeoutMs = config.timeoutMs ?? 100;
   const observeTimeoutMs = config.observeTimeoutMs ?? 1_500;
   const cbThreshold = config.circuitBreakerThreshold ?? 5;
@@ -260,6 +278,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const capabilities: ClientCapabilities = {
     conditionalObserve: true,
     localLease: localCacheEnabled,
+    ...(localCacheEnabled ? { templateLease: true, localIdTracking: true } : {}),
     ...(augmentScannerBundles ? { scriptHints: true } : {}),
   };
 
@@ -273,10 +292,14 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const recentOutcomes: boolean[] = [];
   let recentFailureCount = 0;
 
-  // Bounded server-governed local fast-path leases + hot-IP eviction table.
+  // Bounded server-governed local fast-path leases + template gate + hot-IP table.
   const leaseCache = new Map<string, LocalLeaseEntry>();
   const peerLeaseKeys = new Map<string, Set<string>>();
   const hotPeerIps = new Map<string, number>();
+  const gate = createLocalGateState();
+  let pendingLocalAllows = 0;
+  let lastSyncAt = 0;
+  let syncInFlight = false;
 
   function isEnabled(): boolean {
     if (typeof config.enabled === "function") return config.enabled();
@@ -359,6 +382,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
   function isPeerHot(peerIp: string | undefined, now: number): boolean {
     if (!peerIp) return false;
+    if (gate.isSyncedHotIp(peerIp)) return true;
     const until = hotPeerIps.get(peerIp);
     if (until === undefined) return false;
     if (now >= until) {
@@ -374,6 +398,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     ttlMs = HOT_PEER_IP_TTL_MS,
   ): void {
     if (!peerIp) return;
+    gate.evictPeerIp(peerIp);
     const keys = peerLeaseKeys.get(peerIp);
     if (keys) {
       for (const key of keys) {
@@ -438,6 +463,65 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     }
   }
 
+  function maybeScheduleSync(
+    now: number,
+    waitUntil?: (promise: Promise<unknown>) => void,
+    forceBootstrap = false,
+  ): void {
+    if (
+      !localCacheEnabled ||
+      syncInFlight ||
+      circuitOpenUntil > now ||
+      (!forceBootstrap &&
+        (pendingLocalAllows <= 0 || now - lastSyncAt < SYNC_INTERVAL_MS))
+    ) {
+      return;
+    }
+    const batchAllows = pendingLocalAllows;
+    pendingLocalAllows = 0;
+    lastSyncAt = now;
+    syncInFlight = true;
+
+    const syncTask = (async () => {
+      try {
+        const reqBody: SyncWireRequest = {
+          v: 1,
+          localAllows: batchAllows,
+          knownPolicyVersion: gate.knownPolicyVersion(),
+        };
+        const res = await fetchWithTimeout(
+          fetchImpl,
+          syncUrl,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              authorization: authHeader,
+            },
+            body: JSON.stringify(reqBody),
+          },
+          observeTimeoutMs,
+        );
+        if (res.ok) {
+          const data = (await res.json()) as SyncWireResponse;
+          if (data && data.v === 1 && typeof data.policyVersion === "number") {
+            gate.applySync(data.policyVersion, data.hotIpHashes, data.templates, Date.now());
+          }
+        }
+      } catch {
+        // Sync is best-effort and never impacts customer traffic.
+      } finally {
+        syncInFlight = false;
+      }
+    })();
+
+    if (waitUntil) {
+      waitUntil(syncTask);
+    } else {
+      void syncTask;
+    }
+  }
+
   async function evaluate(
     request: Request,
     meta: LookoutRequestMeta = {},
@@ -453,29 +537,26 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     }
 
     const now = Date.now();
-    const isReadMethod = request.method === "GET" || request.method === "HEAD";
+    const method = request.method.toUpperCase();
+    const isReadMethod = method === "GET" || method === "HEAD";
     const peerIp = meta.peerIp?.trim() || undefined;
-    const leaseEligible =
-      localCacheEnabled &&
-      isReadMethod &&
-      !hasLeaseDisqualifyingHeaders(request.headers) &&
-      !isPeerHot(peerIp, now);
+    const peerHot = isPeerHot(peerIp, now);
+    const disqualifyingHeaders = hasLeaseDisqualifyingHeaders(request.headers);
+    const leaseEligible = localCacheEnabled && isReadMethod && !disqualifyingHeaders && !peerHot;
 
-    let sanitizedHeaders: Record<string, string> | undefined;
+    const sanitizedHeaders = buildSanitizedHeaders(request.headers, trustProxy);
+    const authKey = authKeyFromSanitizedHeaders(sanitizedHeaders);
+    const uaHash = sha256Hex(sanitizedHeaders["user-agent"] ?? "", 12);
+
     let ipLeaseKey: string | undefined;
     let publicLeaseKey: string | undefined;
 
     if (leaseEligible) {
-      sanitizedHeaders = buildSanitizedHeaders(request.headers, trustProxy);
       if (peerIp) {
-        ipLeaseKey = buildIpLeaseKey(
-          peerIp,
-          request.method,
-          request.url,
-          sanitizedHeaders,
-        );
+        ipLeaseKey = buildIpLeaseKey(peerIp, method, request.url, sanitizedHeaders);
         const hit = tryConsumeLease(ipLeaseKey, now);
         if (hit) {
+          pendingLocalAllows += 1;
           return {
             action: "allow",
             peerIp,
@@ -484,17 +565,15 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
               : { report: false },
             leased: true,
             leaseKey: ipLeaseKey,
+            localAuthKey: authKey,
           };
         }
       }
       if (!request.url.includes("?")) {
-        publicLeaseKey = buildPublicLeaseKey(
-          request.method,
-          request.url,
-          sanitizedHeaders,
-        );
+        publicLeaseKey = buildPublicLeaseKey(method, request.url, sanitizedHeaders);
         const hit = tryConsumeLease(publicLeaseKey, now);
         if (hit) {
+          pendingLocalAllows += 1;
           return {
             action: "allow",
             peerIp,
@@ -503,6 +582,123 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
               : { report: false },
             leased: true,
             leaseKey: publicLeaseKey,
+            localAuthKey: authKey,
+          };
+        }
+      }
+    }
+
+    // Read inspectable request body once (shared by local template pre-screen and remote fallback).
+    let rawBody: string | undefined = bodyText;
+    let bodyReadAttempted = bodyText !== undefined;
+    const ensureRawBody = async (): Promise<string | undefined> => {
+      if (bodyReadAttempted) return rawBody;
+      bodyReadAttempted = true;
+      if (inspectBodiesEnabled && isInspectableBody(request, maxInspectBodyBytes)) {
+        try {
+          const clonedBody = request.clone().body;
+          if (clonedBody) {
+            rawBody = await readStreamBounded(clonedBody, maxInspectBodyBytes, false);
+          }
+        } catch {
+          rawBody = undefined;
+        }
+      }
+      return rawBody;
+    };
+
+    // Server-governed route-template lease gate: handles parameterized GETs,
+    // authenticated API mutations, and telemetry POSTs locally in <0.1ms once
+    // the server has vetted the client and learned the route template.
+    let localIdHint: LocalIdHint | undefined;
+    let requestIdsForRecord: readonly string[] = [];
+    const norm = localCacheEnabled ? normalizeLocalPath(request.url) : undefined;
+
+    if (localCacheEnabled && norm && !norm.anomalous) {
+      const matchedPolicy = !peerHot && !disqualifyingHeaders
+        ? gate.matchTemplatePolicy(method, norm.host, norm.template, now)
+        : undefined;
+
+      const transportClean =
+        !meta.transport ||
+        ((meta.transport.botScore === undefined ||
+          meta.transport.botScore >= 30 ||
+          Boolean(meta.transport.verifiedBot)) &&
+          meta.transport.httpProtocol !== "HTTP/1.0" &&
+          meta.transport.tlsVersion !== "TLSv1" &&
+          meta.transport.tlsVersion !== "TLSv1.1");
+
+      const browserDirectEligible =
+        matchedPolicy !== undefined &&
+        transportClean &&
+        ((matchedPolicy.scope === "public" && isCleanPublicBrowserHeaders(request.headers)) ||
+          (matchedPolicy.scope === "browser" && isCleanBrowserWithFetchMeta(request.headers)));
+
+      const hasClientLease =
+        matchedPolicy !== undefined &&
+        transportClean &&
+        (browserDirectEligible ||
+          (peerIp !== undefined &&
+            gate.peekClientLease(peerIp, authKey, uaHash, now) !== undefined));
+
+      let bodyIds: readonly string[] = [];
+      let bodyHasBoundary = false;
+      let bodyClean = true;
+      if (!isReadMethod && (matchedPolicy !== undefined || inspectBodiesEnabled)) {
+        const read = await ensureRawBody();
+        const screen = screenAndExtractBody(
+          request,
+          read,
+          matchedPolicy?.inspectBody ?? "screen",
+        );
+        bodyClean = screen.clean;
+        bodyIds = screen.bodyIds;
+        bodyHasBoundary = screen.hasBoundaryId;
+      }
+
+      const allIds =
+        bodyIds.length > 0 ? [...norm.objectIds, ...bodyIds] : norm.objectIds;
+      requestIdsForRecord = allIds;
+      const hasBoundary = norm.hasBoundaryId || bodyHasBoundary;
+      const idCheckMode = matchedPolicy?.checkIds ?? "strict";
+      const idEval = gate.evaluateLocalIds(
+        peerIp,
+        authKey,
+        allIds,
+        hasBoundary,
+        idCheckMode,
+        now,
+      );
+      localIdHint = idEval.hint;
+
+      if (
+        matchedPolicy &&
+        hasClientLease &&
+        (!matchedPolicy.requireAuth || authKey !== "anon") &&
+        bodyClean &&
+        idEval.allowLocal &&
+        screenHeadersAndQuery(request, request.url) &&
+        (!peerIp || gate.checkIpRate(peerIp, matchedPolicy.maxRpmPerIp, now)) &&
+        (isReadMethod ||
+          !peerIp ||
+          matchedPolicy.inspectBody === "none" ||
+          gate.checkMutationBurst(peerIp, method, norm.path, rawBody, now))
+      ) {
+        if (
+          browserDirectEligible ||
+          (peerIp !== undefined && gate.consumeClientLease(peerIp, authKey, uaHash, now))
+        ) {
+          if (allIds.length > 0 && authKey !== "anon") {
+            gate.recordAccessedIds(peerIp, authKey, allIds, now);
+          }
+          pendingLocalAllows += 1;
+          return {
+            action: "allow",
+            peerIp,
+            observe: { report: false, stripHeaders: DEFAULT_STRIP_HEADERS },
+            leased: true,
+            extractLocalIds: matchedPolicy.extractIds,
+            localAuthKey: authKey,
           };
         }
       }
@@ -519,31 +715,22 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
     let body: string | undefined;
     if (inspectBodiesEnabled) {
-      let rawBody = bodyText;
-      if (rawBody === undefined && isInspectableBody(request, maxInspectBodyBytes)) {
-        try {
-          const clonedBody = request.clone().body;
-          if (clonedBody) {
-            rawBody = await readStreamBounded(clonedBody, maxInspectBodyBytes, false);
-          }
-        } catch {
-          rawBody = undefined;
-        }
-      }
-      if (rawBody !== undefined) {
-        body = sanitizeBodyForWire(request, rawBody, redactBodyFields);
+      const read = await ensureRawBody();
+      if (read !== undefined) {
+        body = sanitizeBodyForWire(request, read, redactBodyFields);
       }
     }
 
     const sanitizedUrl = sanitizeUrlForWire(request.url);
     const payload: EvaluateWireRequest = {
       v: 1,
-      method: request.method,
+      method,
       url: sanitizedUrl,
-      headers: sanitizedHeaders ?? buildSanitizedHeaders(request.headers, trustProxy),
+      headers: sanitizedHeaders,
       ...(peerIp ? { peerIp } : {}),
       ...(meta.transport ? { transport: meta.transport } : {}),
       ...(body !== undefined ? { body } : {}),
+      ...(localIdHint ? { localIdHint } : {}),
       capabilities,
     };
 
@@ -611,26 +798,40 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       };
     }
 
+    const postNow = Date.now();
     if (wire.invalidatePeerIp) {
-      markPeerHot(peerIp, Date.now());
-    } else if (wire.lease && leaseEligible) {
-      const leaseNow = Date.now();
-      if (wire.lease.scope === "ip_route" && ipLeaseKey) {
-        storeLease(
-          ipLeaseKey,
-          wire.lease,
-          peerIp,
-          wire.observe?.stripHeaders,
-          leaseNow,
-        );
-      } else if (wire.lease.scope === "public_route" && publicLeaseKey) {
-        storeLease(
-          publicLeaseKey,
-          wire.lease,
-          undefined,
-          wire.observe?.stripHeaders,
-          leaseNow,
-        );
+      markPeerHot(peerIp, postNow);
+    } else if (localCacheEnabled) {
+      if (wire.lease && leaseEligible) {
+        if (wire.lease.scope === "ip_route" && ipLeaseKey) {
+          storeLease(
+            ipLeaseKey,
+            wire.lease,
+            peerIp,
+            wire.observe?.stripHeaders,
+            postNow,
+          );
+        } else if (wire.lease.scope === "public_route" && publicLeaseKey) {
+          storeLease(
+            publicLeaseKey,
+            wire.lease,
+            undefined,
+            wire.observe?.stripHeaders,
+            postNow,
+          );
+        }
+      }
+      if (wire.clientLease && peerIp && !disqualifyingHeaders) {
+        gate.storeClientLease(peerIp, authKey, uaHash, wire.clientLease, postNow);
+      }
+      if (wire.templatePolicy) {
+        gate.storeTemplatePolicy(wire.templatePolicy, postNow);
+      }
+      if (requestIdsForRecord.length > 0 && authKey !== "anon") {
+        gate.recordAccessedIds(peerIp, authKey, requestIdsForRecord, postNow);
+      }
+      if (gate.knownPolicyVersion() === 0 && lastSyncAt === 0) {
+        maybeScheduleSync(postNow, meta.waitUntil, true);
       }
     }
 
@@ -639,6 +840,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       decisionId: wire.decisionId,
       peerIp,
       observe: wire.observe,
+      localAuthKey: authKey,
     };
   }
 
@@ -648,11 +850,63 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     response: Response,
     waitUntil?: (promise: Promise<unknown>) => void,
   ): Promise<Response> {
+    const isWebSocketUpgrade = response.status === 101;
+    const contentType = response.headers.get("content-type") ?? "";
+    const lowerCt = contentType.toLowerCase();
+
     if (evaluation.leased) {
+      const now = Date.now();
       if (response.status >= 400) {
         if (evaluation.leaseKey) deleteLease(evaluation.leaseKey);
-        markPeerHot(evaluation.peerIp, Date.now(), ERROR_LEASE_COOLDOWN_MS);
+        markPeerHot(evaluation.peerIp, now, ERROR_LEASE_COOLDOWN_MS);
+        return response;
       }
+
+      const canLocalExtract =
+        !isWebSocketUpgrade &&
+        localCacheEnabled &&
+        Boolean(evaluation.extractLocalIds) &&
+        evaluation.peerIp !== undefined &&
+        response.body !== null &&
+        response.status >= 200 &&
+        response.status < 300 &&
+        (lowerCt.includes("application/json") || lowerCt.includes("text/html"));
+
+      if (canLocalExtract) {
+        const rawLen = response.headers.get("content-length");
+        const contentLen = rawLen !== null ? Number(rawLen) : Number.NaN;
+        if (!Number.isFinite(contentLen) || contentLen <= MAX_EXTRACT_BODY_BYTES) {
+          try {
+            const clonedBody = response.clone().body;
+            if (clonedBody) {
+              const localTask = (async () => {
+                const text = await readStreamBounded(
+                  clonedBody,
+                  MAX_EXTRACT_BODY_BYTES,
+                  true,
+                );
+                if (text) {
+                  const ids = extractOpaqueIds(text);
+                  if (ids.length > 0) {
+                    gate.recordSeenIds(
+                      evaluation.peerIp,
+                      evaluation.localAuthKey ?? "anon",
+                      ids,
+                      Date.now(),
+                    );
+                  }
+                }
+              })().catch(() => {});
+              if (waitUntil) waitUntil(localTask);
+              else void localTask;
+            }
+          } catch {
+            // Never affect customer traffic.
+          }
+        }
+      }
+
+      maybeScheduleSync(now, waitUntil);
       return response;
     }
 
@@ -662,9 +916,6 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
     const decisionId = evaluation.decisionId;
     const directive = evaluation.observe;
-    const isWebSocketUpgrade = response.status === 101;
-    const contentType = response.headers.get("content-type") ?? "";
-    const lowerCt = contentType.toLowerCase();
 
     const alwaysReport = directive?.report !== false;
     const reportBecauseError =
@@ -678,8 +929,14 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       (lowerCt.includes("application/json") || lowerCt.includes("text/html"));
     const reportOnlyIfIds =
       !alwaysReport && !reportBecauseError && Boolean(directive?.reportOnIds) && canExtractIds;
+    const localOnlyExtractIds =
+      localCacheEnabled &&
+      !alwaysReport &&
+      !reportBecauseError &&
+      !reportOnlyIfIds &&
+      canExtractIds;
 
-    if (alwaysReport || reportBecauseError || reportOnlyIfIds) {
+    if (alwaysReport || reportBecauseError || reportOnlyIfIds || localOnlyExtractIds) {
       // Tee the response stream synchronously before returning it to the caller,
       // then read at most MAX_EXTRACT_BODY_BYTES asynchronously inside waitUntil
       // so streamed SSR HTML and chunked JSON incur zero TTFB buffering.
@@ -707,8 +964,21 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
             );
             if (text) {
               const ids = extractOpaqueIds(text);
-              if (ids.length > 0) seenIds = ids;
+              if (ids.length > 0) {
+                seenIds = ids;
+                if (localCacheEnabled && evaluation.peerIp) {
+                  gate.recordSeenIds(
+                    evaluation.peerIp,
+                    evaluation.localAuthKey ?? "anon",
+                    ids,
+                    Date.now(),
+                  );
+                }
+              }
             }
+          }
+          if (localOnlyExtractIds) {
+            return;
           }
           if (reportOnlyIfIds && (!seenIds || seenIds.length === 0)) {
             return;

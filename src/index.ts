@@ -7,12 +7,17 @@ export {
 } from "./client";
 export type {
   ClientCapabilities,
+  ClientLeaseDirective,
   EvaluateWireRequest,
   EvaluateWireResponse,
   LeaseDirective,
+  LocalIdHint,
   LookoutRequestMeta,
   LookoutTransport,
   ObserveDirective,
   ObserveWireRequest,
   ScriptHintsDirective,
+  SyncWireRequest,
+  SyncWireResponse,
+  TemplatePolicyDirective,
 } from "./protocol";

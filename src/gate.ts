@@ -1,0 +1,1026 @@
+import { sha256Hex } from "./hash";
+import type {
+  ClientLeaseDirective,
+  LocalIdHint,
+  TemplatePolicyDirective,
+} from "./protocol";
+import { hasLeaseDisqualifyingHeaders } from "./redact";
+
+export interface LocalNormalizedPath {
+  readonly anomalous: boolean;
+  readonly host: string;
+  readonly path: string;
+  readonly template: string;
+  readonly objectIds: readonly string[];
+  readonly hasBoundaryId: boolean;
+}
+
+export interface BodyScreenResult {
+  readonly clean: boolean;
+  readonly bodyIds: readonly string[];
+  readonly hasBoundaryId: boolean;
+}
+
+export interface StoredClientLease {
+  readonly expiresAt: number;
+  remainingHits: number;
+  readonly peerIp: string;
+}
+
+export interface StoredTemplatePolicy {
+  readonly policy: TemplatePolicyDirective;
+  readonly expiresAt: number;
+}
+
+const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const embeddedUuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const hexIdRe = /^[0-9a-f]{16,}$/i;
+const numericIdRe = /^-?\d+$/;
+const prefixedIdRe =
+  /^(?:usr|user|org|tenant|inv|invoice|proj|project|doc|file|job|exp|ord|order|pay|tok|key|sess|acct|cust|sub|team|ws|wh|thr|thread|item|rec|msg|tkt)_[a-z0-9-]{2,64}$/i;
+const prefixedHighEntropyRe = /^[a-z][a-z0-9]{1,15}_([a-z0-9_-]{16,64})$/i;
+const dateSegmentRe = /^\d{4}-\d{2}-\d{2}$/;
+const calendarYearRe = /^(?:199\d|20\d{2})$/;
+const mediaContainerSegRe =
+  /^(?:objects?|files?|uploads?|downloads?|media|avatars?|attachments?|blobs?|storage|images?|audio|video|speech|voice|recordings?|tracks?|assets?|static|chunks?)$/i;
+const templateFileExtRe =
+  /\.(png|jpe?g|webp|gif|svg|ico|avif|heic|pdf|docx?|xlsx?|pptx?|csv|txt|mp4|webm|mov|mp3|m4a|wav|ogg|aac|flac|zip)$/i;
+const dynamicArtifactExtRe =
+  /\.(json|xml|txt|csv|pdf|png|jpe?g|webp|gif|svg|ico|avif|heic|docx?|xlsx?|pptx?|mp4|webm|mov|mp3|m4a|wav|ogg|aac|flac|zip)$/i;
+const embeddedHexHashRe = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?:[^0-9a-f]|$)/i;
+
+// Paths that must always reach Lookout Edge and never match a local template lease.
+const nonLeaseablePathRe =
+  /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.svn(?:\/|$)|\.hg(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|\.kube(?:\/|$)|\.npmrc$|\.ds_store$|wp-config\.php|phpinfo\.php|web\.config$|server-status|actuator(?:\/|$)|_profiler(?:\/|$)|graphql(?:\/|$)|mcp(?:\/|$)|admin(?:\/|$)|debug(?:\/|$)|internal(?:\/|$)|exports?(?:\/|$|\.[a-z0-9]+$)|webhooks?(?:\/|$)|openapi\.(?:json|ya?ml)|swagger(?:\.json|-ui)|api-docs(?:\/|$))|\.(?:map|php[3457]?|phtml|sql|bak|jsp|aspx?)$/i;
+
+const boundaryIdValues = new Set([
+  "0",
+  "-1",
+  "-0",
+  "999999",
+  "9999999",
+  "999999999",
+  "2147483647",
+  "2147483648",
+  "00000000-0000-0000-0000-000000000000",
+  "ffffffff-ffff-ffff-ffff-ffffffffffff",
+]);
+
+const sensitiveQueryNames = new Set([
+  "admin",
+  "is_admin",
+  "isadmin",
+  "debug",
+  "internal",
+  "bypass",
+  "role",
+  "roles",
+  "root",
+  "exec",
+  "cmd",
+  "command",
+  "shell",
+  "eval",
+  "config",
+  "env",
+]);
+
+const tamperBodyKeys = new Set([
+  "__proto__",
+  "prototype",
+  "constructor",
+  "$type",
+  "role",
+  "roles",
+  "is_admin",
+  "isadmin",
+  "admin",
+  "is_superuser",
+  "issuperuser",
+  "superuser",
+  "permissions",
+  "tier",
+  "plan",
+  "price",
+  "amount",
+  "discount",
+  "balance",
+  "credits",
+  "total",
+  "quantity",
+  "verified",
+  "email_verified",
+  "emailverified",
+  "subscription_status",
+  "subscriptionstatus",
+]);
+
+const bodyIdKeyRe =
+  /^(?:id|uuid|tenant|org|account|user|owner|project|order|invoice|workspace|thread|ticket|document|file|record|target|customer|member|team|profile|billing|payment|subscription|export|webhook|report|key|token)(?:_?id|_?uuid)?$/i;
+const strictNumericIdKeyRe = /^(?:id|[a-z0-9_]*_id|[a-z0-9]+Id)$/i;
+
+const suspiciousOriginOrRefererRe =
+  /(?:169\.254\.|metadata\.google|metadata\.goog|oast\.|oastify\.|interact\.sh|interactsh\.|burpcollaborator|canarytokens|cors-probe\.invalid|evil\.|attacker\.|probe\.|example\.(?:com|org|net))/i;
+
+const injectionScreenRe =
+  /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|focus|click)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|oast\.(?:pro|live|site|online|fun|me)|oastify\.com|interact\.sh|interactsh\.com|burpcollaborator\.net|canarytokens\.com|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/)+(?:all(?:\s|\/\*[^*]{0,32}\*\/)+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
+
+const quickRawBodyRe =
+  /(?:169\.254\.|metadata\.google|metadata\.goog|oast\.|oastify\.|interact\.sh|interactsh\.|burpcollaborator|<!entity|<!doctype|__proto__|rO0AB|phar:\/\/|gopher:\/\/|file:\/\/|<\s*script\b|union(?:\s|\/\*)|\/etc\/passwd|\$\{|\{\{)/i;
+
+const uploadHeaders = ["content-disposition", "x-file-name", "x-filename"] as const;
+
+function isOpaqueHighEntropySegment(seg: string): boolean {
+  if (seg.length < 14 || seg.length > 96) return false;
+  if (!/^[a-z0-9._-]+$/i.test(seg)) return false;
+  if (templateFileExtRe.test(seg) || /\.(?:js|mjs|css|html?|json|xml|map|php|sql|bak)$/i.test(seg)) {
+    return false;
+  }
+  const digits = (seg.match(/\d/g) ?? []).length;
+  if (digits >= 3) return true;
+  return seg.length >= 16 && digits >= 1 && /[A-Z]/.test(seg) && /[a-z]/.test(seg);
+}
+
+export function isHighEntropyLocalId(value: string): boolean {
+  if (!value || boundaryIdValues.has(value.toLowerCase())) return false;
+  if (uuidRe.test(value)) return true;
+  const lower = value.toLowerCase();
+  if (
+    /^[0-9a-f]{16,}$/.test(lower) &&
+    !/^([0-9a-f])\1+$/.test(lower) &&
+    new Set(lower).size >= 4
+  ) {
+    return true;
+  }
+  const prefMatch = prefixedHighEntropyRe.exec(value);
+  if (prefMatch?.[1]) {
+    const suffix = prefMatch[1];
+    if (
+      isHighEntropyLocalId(suffix) ||
+      (suffix.length >= 16 &&
+        isOpaqueHighEntropySegment(suffix) &&
+        new Set(suffix.toLowerCase()).size >= 6)
+    ) {
+      return true;
+    }
+  }
+  return value.length >= 20 && isOpaqueHighEntropySegment(value);
+}
+
+function rawPathname(rawUrl: string): string {
+  const match = /^https?:\/\/[^/?#]+([^?#]*)/i.exec(rawUrl);
+  return match?.[1] || "/";
+}
+
+export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
+  const raw = rawPathname(rawUrl);
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return {
+      anomalous: true,
+      host: "",
+      path: "/",
+      template: "/",
+      objectIds: [],
+      hasBoundaryId: false,
+    };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (
+    raw.includes("\\") ||
+    raw.includes(";") ||
+    raw.includes("\0") ||
+    /\/{2,}|%(?:00|2e|2f|3b|5c|25(?:2e|2f|5c|00))/i.test(raw) ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(raw)
+  ) {
+    return {
+      anomalous: true,
+      host,
+      path: raw,
+      template: raw,
+      objectIds: [],
+      hasBoundaryId: false,
+    };
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return {
+      anomalous: true,
+      host,
+      path: raw,
+      template: raw,
+      objectIds: [],
+      hasBoundaryId: false,
+    };
+  }
+
+  if (
+    !decoded.startsWith("/") ||
+    decoded.includes("\\") ||
+    decoded.includes(";") ||
+    /\/{2,}|[\u0000-\u001f\u007f]/.test(decoded) ||
+    /(?:^|\/)\.\.?(?:\/|$)/.test(decoded)
+  ) {
+    return {
+      anomalous: true,
+      host,
+      path: decoded,
+      template: decoded,
+      objectIds: [],
+      hasBoundaryId: false,
+    };
+  }
+
+  const normalized = decoded.length > 1 ? decoded.replace(/\/+$/, "") : decoded;
+  if (nonLeaseablePathRe.test(normalized)) {
+    return {
+      anomalous: true,
+      host,
+      path: normalized,
+      template: normalized,
+      objectIds: [],
+      hasBoundaryId: false,
+    };
+  }
+
+  const parts = normalized === "/" ? [""] : normalized.split("/");
+  let inDynamicOrMedia = false;
+  let hasOpaqueParentId = false;
+  let hasBoundaryId = false;
+  const objectIds: string[] = [];
+
+  const mapped = parts.map((seg, idx) => {
+    if (idx === 0 || !seg) return seg;
+    if (uuidRe.test(seg) || hexIdRe.test(seg) || prefixedIdRe.test(seg)) {
+      inDynamicOrMedia = true;
+      hasOpaqueParentId = true;
+      objectIds.push(seg);
+      if (boundaryIdValues.has(seg.toLowerCase())) hasBoundaryId = true;
+      return "{id}";
+    }
+    if (numericIdRe.test(seg)) {
+      inDynamicOrMedia = true;
+      const isNeg = /^-\d+$/.test(seg);
+      const isYear = !isNeg && calendarYearRe.test(seg);
+      const isPositional = hasOpaqueParentId && !isNeg && /^\d{1,4}$/.test(seg);
+      if (!isYear && !isPositional) {
+        objectIds.push(seg);
+        if (isNeg || boundaryIdValues.has(seg.toLowerCase())) hasBoundaryId = true;
+      }
+      return "{id}";
+    }
+    if (dateSegmentRe.test(seg) || isOpaqueHighEntropySegment(seg)) {
+      inDynamicOrMedia = true;
+      return "{id}";
+    }
+    if (embeddedUuidRe.test(seg)) {
+      inDynamicOrMedia = true;
+      const extMatch = templateFileExtRe.exec(seg);
+      return extMatch?.[1] ? `{file}.${extMatch[1].toLowerCase()}` : "{id}";
+    }
+    const extMatch = templateFileExtRe.exec(seg);
+    if (extMatch?.[1]) {
+      const stem = seg.slice(0, extMatch.index);
+      if (inDynamicOrMedia || isHighEntropyLocalId(stem) || embeddedHexHashRe.test(stem)) {
+        inDynamicOrMedia = true;
+        return `{file}.${extMatch[1].toLowerCase()}`;
+      }
+    }
+    if (inDynamicOrMedia && idx === parts.length - 1) {
+      const artifactExt = dynamicArtifactExtRe.exec(seg);
+      if (artifactExt?.[1]) {
+        return `{file}.${artifactExt[1].toLowerCase()}`;
+      }
+    }
+    if (mediaContainerSegRe.test(seg)) {
+      inDynamicOrMedia = true;
+    }
+    return seg;
+  });
+
+  for (const [key, val] of parsed.searchParams.entries()) {
+    const k = key.toLowerCase();
+    if (
+      k === "id" ||
+      k.endsWith("_id") ||
+      k.endsWith("id") ||
+      k === "uuid" ||
+      k === "tenant" ||
+      k === "org" ||
+      k === "account" ||
+      k === "user"
+    ) {
+      if (val.length > 0 && val.length <= 128) {
+        objectIds.push(val);
+        if (boundaryIdValues.has(val.toLowerCase()) || /^-\d+$/.test(val)) {
+          hasBoundaryId = true;
+        }
+      }
+    }
+  }
+
+  return {
+    anomalous: false,
+    host,
+    path: normalized || "/",
+    template: normalized === "/" ? "/" : mapped.join("/") || "/",
+    objectIds,
+    hasBoundaryId,
+  };
+}
+
+function hasMalformedJwtHeader(rawAuth: string | null): boolean {
+  if (!rawAuth) return false;
+  const trimmed = rawAuth.trim();
+  if (!/^bearer\s+/i.test(trimmed)) return false;
+  const token = trimmed.replace(/^bearer\s+/i, "").trim();
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  try {
+    const seg = parts[0]!.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = seg.length % 4;
+    const padded = pad === 0 ? seg : seg + "=".repeat(4 - pad);
+    const parsed = JSON.parse(atob(padded)) as Record<string, unknown>;
+    const alg = typeof parsed.alg === "string" ? parsed.alg.toLowerCase() : "";
+    if (alg === "none" || alg === "") return true;
+    if (
+      typeof parsed.jku === "string" ||
+      typeof parsed.x5u === "string" ||
+      (typeof parsed.jwk === "object" && parsed.jwk !== null)
+    ) {
+      return true;
+    }
+    if (typeof parsed.kid === "string" && injectionScreenRe.test(parsed.kid)) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function matchesInjectionScreen(value: string): boolean {
+  if (injectionScreenRe.test(value)) return true;
+  if (value.includes("/*")) {
+    const joined = value.replace(/\/\*[^*]{0,64}\*\//g, "");
+    const spaced = value.replace(/\/\*[^*]{0,64}\*\//g, " ");
+    if (injectionScreenRe.test(joined) || injectionScreenRe.test(spaced)) return true;
+  }
+  return false;
+}
+
+export function isCleanBrowserWithFetchMeta(headers: Headers): boolean {
+  const ua = headers.get("user-agent") ?? "";
+  if (!ua.includes("Mozilla/5.0")) return false;
+  if (!headers.get("accept-language")) return false;
+  const sfs = (headers.get("sec-fetch-site") ?? "").toLowerCase();
+  if (sfs !== "none" && sfs !== "same-origin" && sfs !== "same-site") {
+    return false;
+  }
+  if (/headless|playwright|puppeteer|selenium|webdriver|phantomjs/i.test(ua)) {
+    return false;
+  }
+  return true;
+}
+
+export function isCleanPublicBrowserHeaders(headers: Headers): boolean {
+  const ua = headers.get("user-agent") ?? "";
+  if (!ua.includes("Mozilla/5.0")) return false;
+  if (!headers.get("accept-language")) return false;
+  const sfs = (headers.get("sec-fetch-site") ?? "").toLowerCase();
+  if (sfs && sfs !== "none" && sfs !== "same-origin" && sfs !== "same-site") {
+    return false;
+  }
+  if (/headless|playwright|puppeteer|selenium|webdriver|phantomjs/i.test(ua)) {
+    return false;
+  }
+  return true;
+}
+
+export function screenHeadersAndQuery(request: Request, rawUrl: string): boolean {
+  if (hasLeaseDisqualifyingHeaders(request.headers)) return false;
+  if ((request.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
+    return false;
+  }
+  for (const h of uploadHeaders) {
+    if (request.headers.has(h)) return false;
+  }
+  if (hasMalformedJwtHeader(request.headers.get("authorization"))) return false;
+
+  const referer = request.headers.get("referer");
+  if (referer && suspiciousOriginOrRefererRe.test(referer)) return false;
+  const origin = request.headers.get("origin");
+  if (origin && suspiciousOriginOrRefererRe.test(origin)) return false;
+
+  const qIdx = rawUrl.indexOf("?");
+  if (qIdx >= 0) {
+    const rawQuery = rawUrl.slice(qIdx + 1);
+    let decodedQuery = rawQuery;
+    try {
+      decodedQuery = decodeURIComponent(rawQuery);
+    } catch {
+      return false;
+    }
+    if (matchesInjectionScreen(rawQuery) || matchesInjectionScreen(decodedQuery)) {
+      return false;
+    }
+    try {
+      const params = new URL(rawUrl).searchParams;
+      let count = 0;
+      for (const [k, v] of params.entries()) {
+        count += 1;
+        if (count > 12) return false;
+        const lowerKey = k.toLowerCase();
+        if (sensitiveQueryNames.has(lowerKey)) return false;
+        if (v.length > 512) return false;
+        if (matchesInjectionScreen(v)) return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function screenAndExtractBody(
+  request: Request,
+  rawBody: string | undefined,
+  inspectBody: "none" | "screen",
+): BodyScreenResult {
+  if (request.method === "GET" || request.method === "HEAD") {
+    return { clean: true, bodyIds: [], hasBoundaryId: false };
+  }
+  if (rawBody === undefined) {
+    // Unread/large/binary/multipart body -> let server decide when screening is required.
+    return {
+      clean: inspectBody === "none" && request.body === null,
+      bodyIds: [],
+      hasBoundaryId: false,
+    };
+  }
+  if (rawBody.length === 0) {
+    return { clean: true, bodyIds: [], hasBoundaryId: false };
+  }
+
+  const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+  const trimmed = rawBody.trimStart();
+  if (
+    ct.includes("xml") ||
+    ct.includes("multipart") ||
+    ct.includes("graphql") ||
+    trimmed.startsWith("<")
+  ) {
+    return { clean: false, bodyIds: [], hasBoundaryId: false };
+  }
+
+  if (quickRawBodyRe.test(rawBody)) {
+    return { clean: false, bodyIds: [], hasBoundaryId: false };
+  }
+
+  if (inspectBody === "none") {
+    return { clean: true, bodyIds: [], hasBoundaryId: false };
+  }
+
+  const bodyIds: string[] = [];
+  const seenIds = new Set<string>();
+  let hasBoundaryId = false;
+
+  if (ct.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      return { clean: false, bodyIds: [], hasBoundaryId: false };
+    }
+    let clean = true;
+    const walk = (node: unknown, depth: number): void => {
+      if (!clean || depth > 6 || node === null || node === undefined) return;
+      if (typeof node === "string") {
+        if (node.length <= 8_192 && matchesInjectionScreen(node)) {
+          clean = false;
+        }
+        return;
+      }
+      if (typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        if (node.length > 64) {
+          clean = false;
+          return;
+        }
+        for (let i = 0; i < node.length; i += 1) {
+          walk(node[i], depth + 1);
+          if (!clean) return;
+        }
+        return;
+      }
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        const lower = k.toLowerCase();
+        if (lower.startsWith("$") || tamperBodyKeys.has(lower)) {
+          clean = false;
+          return;
+        }
+        if (bodyIdKeyRe.test(k)) {
+          if (typeof v === "string") {
+            const val = v.trim();
+            if (val.length > 0 && val.length <= 128) {
+              if (boundaryIdValues.has(val.toLowerCase()) || /^-\d+$/.test(val)) {
+                hasBoundaryId = true;
+              }
+              if (uuidRe.test(val) || prefixedIdRe.test(val)) {
+                const lv = val.toLowerCase();
+                if (!seenIds.has(lv) && bodyIds.length < 16) {
+                  seenIds.add(lv);
+                  bodyIds.push(val);
+                }
+              }
+              if (injectionScreenRe.test(val)) {
+                clean = false;
+                return;
+              }
+            }
+          } else if (typeof v === "number" && Number.isFinite(v) && strictNumericIdKeyRe.test(k)) {
+            if (v < 0 || boundaryIdValues.has(String(v))) {
+              hasBoundaryId = true;
+            }
+          } else if (v && typeof v === "object") {
+            walk(v, depth + 1);
+          }
+        } else {
+          walk(v, depth + 1);
+        }
+        if (!clean) return;
+      }
+    };
+    walk(parsed, 0);
+    return { clean, bodyIds, hasBoundaryId };
+  }
+
+  if (ct.includes("x-www-form-urlencoded")) {
+    const params = new URLSearchParams(rawBody);
+    for (const [k, v] of params.entries()) {
+      const lower = k.toLowerCase();
+      if (lower.startsWith("$") || tamperBodyKeys.has(lower) || injectionScreenRe.test(v)) {
+        return { clean: false, bodyIds: [], hasBoundaryId: false };
+      }
+    }
+    return { clean: true, bodyIds: [], hasBoundaryId: false };
+  }
+
+  if (injectionScreenRe.test(rawBody)) {
+    return { clean: false, bodyIds: [], hasBoundaryId: false };
+  }
+  return { clean: true, bodyIds: [], hasBoundaryId: false };
+}
+
+export function authKeyFromSanitizedHeaders(
+  headers: Readonly<Record<string, string>>,
+): string {
+  const auth = headers["authorization"];
+  if (auth) return `auth:${auth}`;
+  const apiKey = headers["x-api-key"];
+  if (apiKey) return `key:${apiKey}`;
+  const cookie = headers["cookie"];
+  if (cookie && cookie.includes("_lk_session=")) {
+    const m = /_lk_session=([0-9a-f]+)/i.exec(cookie);
+    if (m?.[1]) return `cookie:${m[1]}`;
+  }
+  return "anon";
+}
+
+function stableJwtSubFromAuthKey(authKey: string): string | undefined {
+  const m = /^auth:bearer\s+[A-Za-z0-9_-]+\.sub\.([0-9a-f]+)$/i.exec(authKey);
+  return m?.[1]?.toLowerCase();
+}
+
+export interface LocalGateState {
+  isSyncedHotIp(peerIp: string | undefined): boolean;
+  applySync(
+    policyVersion: number,
+    hotIpHashes?: readonly string[],
+    templates?: readonly TemplatePolicyDirective[],
+    now?: number,
+  ): void;
+  knownPolicyVersion(): number;
+  storeClientLease(
+    peerIp: string,
+    authKey: string,
+    uaHash: string,
+    lease: ClientLeaseDirective,
+    now: number,
+  ): void;
+  peekClientLease(
+    peerIp: string,
+    authKey: string,
+    uaHash: string,
+    now: number,
+  ): StoredClientLease | undefined;
+  consumeClientLease(
+    peerIp: string,
+    authKey: string,
+    uaHash: string,
+    now: number,
+  ): boolean;
+  storeTemplatePolicy(policy: TemplatePolicyDirective, now: number): void;
+  matchTemplatePolicy(
+    method: string,
+    host: string,
+    template: string,
+    now: number,
+  ): TemplatePolicyDirective | undefined;
+  evictPeerIp(peerIp: string | undefined): void;
+  recordSeenIds(
+    peerIp: string | undefined,
+    authKey: string,
+    ids: readonly string[],
+    now: number,
+  ): void;
+  recordAccessedIds(
+    peerIp: string | undefined,
+    authKey: string,
+    ids: readonly string[],
+    now: number,
+  ): void;
+  evaluateLocalIds(
+    peerIp: string | undefined,
+    authKey: string,
+    ids: readonly string[],
+    hasBoundaryId: boolean,
+    checkMode: "none" | "media" | "strict",
+    now: number,
+  ): { readonly allowLocal: boolean; readonly hint?: LocalIdHint | undefined };
+  checkIpRate(peerIp: string, maxRpm: number, now: number): boolean;
+  checkMutationBurst(
+    peerIp: string,
+    method: string,
+    path: string,
+    bodyText: string | undefined,
+    now: number,
+  ): boolean;
+}
+
+const MAX_CLIENT_LEASES = 4_096;
+const MAX_TEMPLATES = 512;
+const MAX_SESSIONS = 2_048;
+const MAX_SESSION_IDS = 256;
+const MAX_IP_ID_OWNERS = 4_096;
+const IP_ID_TTL_MS = 120_000;
+const MAX_RATE_IPS = 4_096;
+const MAX_MUTATION_KEYS = 1_024;
+const MAX_CLIENT_LEASE_TTL_SEC = 900;
+const MAX_CLIENT_LEASE_HITS = 1_000;
+const MAX_TEMPLATE_TTL_SEC = 900;
+
+export function createLocalGateState(): LocalGateState {
+  let policyVersion = 0;
+  let syncedHotIpHashes = new Set<string>();
+  const clientLeases = new Map<string, StoredClientLease>();
+  const peerClientKeys = new Map<string, Set<string>>();
+  const templates = new Map<string, StoredTemplatePolicy>();
+  const sessionSeenIds = new Map<string, { updatedAt: number; ids: Set<string> }>();
+  const ipIdOwners = new Map<
+    string,
+    { updatedAt: number; authKeys: Set<string>; jwtSubs: Set<string>; hasAuthed: boolean }
+  >();
+  const ipRates = new Map<string, { windowStart: number; count: number }>();
+  const mutationBursts = new Map<string, number[]>();
+
+  function deleteClientLeaseKey(key: string): void {
+    const rec = clientLeases.get(key);
+    if (!rec) return;
+    clientLeases.delete(key);
+    const set = peerClientKeys.get(rec.peerIp);
+    if (set) {
+      set.delete(key);
+      if (set.size === 0) peerClientKeys.delete(rec.peerIp);
+    }
+  }
+
+  function clientLeaseKey(peerIp: string, authKey: string, uaHash: string): string {
+    return `${peerIp}\0${authKey}\0${uaHash}`;
+  }
+
+  function templateKey(method: string, host: string, template: string): string {
+    return `${method.toUpperCase()} ${host}${template}`;
+  }
+
+  function sessionKeyFor(peerIp: string, authKey: string): string {
+    return `${peerIp}\0${authKey}`;
+  }
+
+  function recordIpIdOwner(
+    peerIp: string,
+    authKey: string,
+    idLower: string,
+    now: number,
+  ): void {
+    if (authKey === "anon") return;
+    const key = `${peerIp}\0${idLower}`;
+    let rec = ipIdOwners.get(key);
+    if (rec && now - rec.updatedAt >= IP_ID_TTL_MS) {
+      ipIdOwners.delete(key);
+      rec = undefined;
+    }
+    if (!rec) {
+      if (ipIdOwners.size >= MAX_IP_ID_OWNERS) {
+        const oldest = ipIdOwners.keys().next().value;
+        if (oldest !== undefined) ipIdOwners.delete(oldest);
+      }
+      rec = { updatedAt: now, authKeys: new Set(), jwtSubs: new Set(), hasAuthed: true };
+      ipIdOwners.set(key, rec);
+    }
+    rec.updatedAt = now;
+    rec.hasAuthed = true;
+    if (rec.authKeys.size < 8) rec.authKeys.add(authKey);
+    const sub = stableJwtSubFromAuthKey(authKey);
+    if (sub && rec.jwtSubs.size < 8) rec.jwtSubs.add(sub);
+  }
+
+  return {
+    isSyncedHotIp(peerIp: string | undefined): boolean {
+      if (!peerIp || syncedHotIpHashes.size === 0) return false;
+      return syncedHotIpHashes.has(sha256Hex(peerIp, 16));
+    },
+
+    applySync(
+      nextVersion: number,
+      hotIpHashes?: readonly string[],
+      nextTemplates?: readonly TemplatePolicyDirective[],
+      now = Date.now(),
+    ): void {
+      if (nextVersion > policyVersion) policyVersion = nextVersion;
+      if (hotIpHashes) {
+        syncedHotIpHashes = new Set(hotIpHashes);
+      }
+      if (nextTemplates) {
+        for (const tpl of nextTemplates) {
+          this.storeTemplatePolicy(tpl, now);
+        }
+      }
+    },
+
+    knownPolicyVersion(): number {
+      return policyVersion;
+    },
+
+    storeClientLease(
+      peerIp: string,
+      authKey: string,
+      uaHash: string,
+      lease: ClientLeaseDirective,
+      now: number,
+    ): void {
+      const ttlSec = Math.max(0, Math.min(lease.ttlSec || 0, MAX_CLIENT_LEASE_TTL_SEC));
+      const maxHits = Math.max(0, Math.min(lease.maxHits || 0, MAX_CLIENT_LEASE_HITS));
+      if (!peerIp || ttlSec <= 0 || maxHits <= 0) return;
+
+      const key = clientLeaseKey(peerIp, authKey, uaHash);
+      if (clientLeases.has(key)) {
+        deleteClientLeaseKey(key);
+      } else if (clientLeases.size >= MAX_CLIENT_LEASES) {
+        const oldest = clientLeases.keys().next().value;
+        if (oldest !== undefined) deleteClientLeaseKey(oldest);
+      }
+      clientLeases.set(key, {
+        expiresAt: now + ttlSec * 1_000,
+        remainingHits: maxHits,
+        peerIp,
+      });
+      let set = peerClientKeys.get(peerIp);
+      if (!set) {
+        set = new Set();
+        peerClientKeys.set(peerIp, set);
+      }
+      set.add(key);
+    },
+
+    peekClientLease(
+      peerIp: string,
+      authKey: string,
+      uaHash: string,
+      now: number,
+    ): StoredClientLease | undefined {
+      const key = clientLeaseKey(peerIp, authKey, uaHash);
+      const rec = clientLeases.get(key);
+      if (!rec) return undefined;
+      if (now >= rec.expiresAt || rec.remainingHits <= 0) {
+        deleteClientLeaseKey(key);
+        return undefined;
+      }
+      return rec;
+    },
+
+    consumeClientLease(
+      peerIp: string,
+      authKey: string,
+      uaHash: string,
+      now: number,
+    ): boolean {
+      const key = clientLeaseKey(peerIp, authKey, uaHash);
+      const rec = clientLeases.get(key);
+      if (!rec || now >= rec.expiresAt || rec.remainingHits <= 0) {
+        if (rec) deleteClientLeaseKey(key);
+        return false;
+      }
+      rec.remainingHits -= 1;
+      if (rec.remainingHits <= 0) deleteClientLeaseKey(key);
+      return true;
+    },
+
+    storeTemplatePolicy(policy: TemplatePolicyDirective, now: number): void {
+      const ttlSec = Math.max(0, Math.min(policy.ttlSec || 0, MAX_TEMPLATE_TTL_SEC));
+      if (!policy.method || !policy.template || ttlSec <= 0) return;
+      const key = templateKey(
+        policy.method,
+        (policy.host ?? "").toLowerCase(),
+        policy.template,
+      );
+      if (!templates.has(key) && templates.size >= MAX_TEMPLATES) {
+        const oldest = templates.keys().next().value;
+        if (oldest !== undefined) templates.delete(oldest);
+      }
+      templates.set(key, { policy, expiresAt: now + ttlSec * 1_000 });
+    },
+
+    matchTemplatePolicy(
+      method: string,
+      host: string,
+      template: string,
+      now: number,
+    ): TemplatePolicyDirective | undefined {
+      const m = method.toUpperCase();
+      const hostKey = templateKey(m, host.toLowerCase(), template);
+      const genericKey = templateKey(m, "", template);
+      for (const key of [hostKey, genericKey]) {
+        const rec = templates.get(key);
+        if (!rec) continue;
+        if (now >= rec.expiresAt) {
+          templates.delete(key);
+          continue;
+        }
+        return rec.policy;
+      }
+      return undefined;
+    },
+
+    evictPeerIp(peerIp: string | undefined): void {
+      if (!peerIp) return;
+      const keys = peerClientKeys.get(peerIp);
+      if (keys) {
+        for (const k of keys) clientLeases.delete(k);
+        peerClientKeys.delete(peerIp);
+      }
+    },
+
+    recordSeenIds(
+      peerIp: string | undefined,
+      authKey: string,
+      ids: readonly string[],
+      now: number,
+    ): void {
+      if (!peerIp || ids.length === 0) return;
+      const sk = sessionKeyFor(peerIp, authKey);
+      let rec = sessionSeenIds.get(sk);
+      if (!rec) {
+        if (sessionSeenIds.size >= MAX_SESSIONS) {
+          const oldest = sessionSeenIds.keys().next().value;
+          if (oldest !== undefined) sessionSeenIds.delete(oldest);
+        }
+        rec = { updatedAt: now, ids: new Set() };
+        sessionSeenIds.set(sk, rec);
+      }
+      rec.updatedAt = now;
+      for (const raw of ids) {
+        const idLower = raw.toLowerCase();
+        if (rec.ids.size < MAX_SESSION_IDS) {
+          rec.ids.add(idLower);
+        }
+        recordIpIdOwner(peerIp, authKey, idLower, now);
+      }
+    },
+
+    recordAccessedIds(
+      peerIp: string | undefined,
+      authKey: string,
+      ids: readonly string[],
+      now: number,
+    ): void {
+      if (!peerIp || authKey === "anon" || ids.length === 0) return;
+      for (const raw of ids) {
+        recordIpIdOwner(peerIp, authKey, raw.toLowerCase(), now);
+      }
+    },
+
+    evaluateLocalIds(
+      peerIp: string | undefined,
+      authKey: string,
+      ids: readonly string[],
+      hasBoundaryId: boolean,
+      checkMode: "none" | "media" | "strict",
+      now: number,
+    ): { readonly allowLocal: boolean; readonly hint?: LocalIdHint | undefined } {
+      if (hasBoundaryId) {
+        return { allowLocal: false };
+      }
+      if (ids.length === 0 || checkMode === "none") {
+        return { allowLocal: true };
+      }
+      if (!peerIp) {
+        return { allowLocal: false };
+      }
+
+      const sk = sessionKeyFor(peerIp, authKey);
+      const seenSet = sessionSeenIds.get(sk)?.ids;
+      const curSub = stableJwtSubFromAuthKey(authKey);
+      let allSeenBySelf = true;
+      let anyCrossSession = false;
+      let anyAuthStrip = false;
+      let anyUnseenLowEntropy = false;
+
+      for (const raw of ids) {
+        const idLower = raw.toLowerCase();
+        const seenBySelf = Boolean(seenSet?.has(idLower));
+        if (!seenBySelf) allSeenBySelf = false;
+
+        const owner = ipIdOwners.get(`${peerIp}\0${idLower}`);
+        if (owner && now - owner.updatedAt < IP_ID_TTL_MS) {
+          if (authKey === "anon" && owner.hasAuthed) {
+            anyAuthStrip = true;
+          } else if (authKey !== "anon" && !seenBySelf) {
+            const diffAuth = [...owner.authKeys].some((k) => k !== authKey);
+            const diffSub =
+              curSub !== undefined &&
+              owner.jwtSubs.size > 0 &&
+              [...owner.jwtSubs].some((s) => s !== curSub);
+            if (diffSub || (diffAuth && !(checkMode === "media" && isHighEntropyLocalId(raw)))) {
+              anyCrossSession = true;
+            }
+          }
+        }
+
+        if (!seenBySelf) {
+          if (!isHighEntropyLocalId(raw) || authKey === "anon") {
+            anyUnseenLowEntropy = true;
+          }
+        }
+      }
+
+      if (anyAuthStrip) {
+        return { allowLocal: false, hint: { authStrip: true } };
+      }
+      if (anyCrossSession) {
+        return { allowLocal: false, hint: { crossSession: true } };
+      }
+      if (anyUnseenLowEntropy) {
+        return { allowLocal: false };
+      }
+      return {
+        allowLocal: true,
+        ...(allSeenBySelf ? { hint: { seenBySelf: true } } : {}),
+      };
+    },
+
+    checkIpRate(peerIp: string, maxRpm: number, now: number): boolean {
+      let rec = ipRates.get(peerIp);
+      if (!rec) {
+        if (ipRates.size >= MAX_RATE_IPS) {
+          const oldest = ipRates.keys().next().value;
+          if (oldest !== undefined) ipRates.delete(oldest);
+        }
+        rec = { windowStart: now, count: 0 };
+        ipRates.set(peerIp, rec);
+      } else if (now - rec.windowStart >= 60_000) {
+        rec.windowStart = now;
+        rec.count = 0;
+      }
+      if (rec.count >= maxRpm) return false;
+      rec.count += 1;
+      return true;
+    },
+
+    checkMutationBurst(
+      peerIp: string,
+      method: string,
+      path: string,
+      bodyText: string | undefined,
+      now: number,
+    ): boolean {
+      const key = `${peerIp}\0${method}\0${path}\0${bodyText ? sha256Hex(bodyText, 12) : "0"}`;
+      const prev = mutationBursts.get(key) ?? [];
+      const recent = prev.filter((t) => now - t <= 250);
+      recent.push(now);
+      if (!mutationBursts.has(key) && mutationBursts.size >= MAX_MUTATION_KEYS) {
+        const oldest = mutationBursts.keys().next().value;
+        if (oldest !== undefined) mutationBursts.delete(oldest);
+      }
+      mutationBursts.set(key, recent);
+      // 2+ identical mutations within 250ms always escalate to Lookout Edge.
+      return recent.length < 2;
+    },
+  };
+}

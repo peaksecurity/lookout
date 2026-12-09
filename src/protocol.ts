@@ -26,8 +26,21 @@ export interface ClientCapabilities {
   readonly conditionalObserve?: boolean | undefined;
   /** SDK supports server-issued short-TTL local fast-path leases and IP invalidation. */
   readonly localLease?: boolean | undefined;
+  /** SDK supports server-issued session leases and learned route-template policies. */
+  readonly templateLease?: boolean | undefined;
+  /** SDK tracks observed resource IDs locally in isolate RAM to skip benign 2xx observes. */
+  readonly localIdTracking?: boolean | undefined;
   /** Opt-in: customer enabled non-executable comment hints on automated JS bundle fetches. */
   readonly scriptHints?: boolean | undefined;
+}
+
+export interface LocalIdHint {
+  /** True when the SDK confirmed this session previously received the requested IDs in a 2xx response. */
+  readonly seenBySelf?: boolean | undefined;
+  /** True when another authenticated session on this IP previously received or accessed the requested ID. */
+  readonly crossSession?: boolean | undefined;
+  /** True when an authenticated session on this IP previously accessed the requested ID and this call is anonymous. */
+  readonly authStrip?: boolean | undefined;
 }
 
 export interface ScriptHintsDirective {
@@ -45,6 +58,7 @@ export interface EvaluateWireRequest {
   readonly peerIp?: string | undefined;
   readonly transport?: LookoutTransport | undefined;
   readonly body?: string | undefined;
+  readonly localIdHint?: LocalIdHint | undefined;
   readonly capabilities?: ClientCapabilities | undefined;
 }
 
@@ -55,6 +69,40 @@ export interface LeaseDirective {
   readonly maxHits: number;
   /** Scope of the local lease: per-client IP + auth + route, or public route for non-hot IPs. */
   readonly scope: "ip_route" | "public_route";
+}
+
+export interface ClientLeaseDirective {
+  /** Seconds a vetted client `(peerIp, auth, ua)` may use server-approved route template policies locally. */
+  readonly ttlSec: number;
+  /** Max local requests before refreshing the client lease with Lookout Edge. */
+  readonly maxHits: number;
+}
+
+export interface TemplatePolicyDirective {
+  /** Uppercase HTTP method (e.g. `GET`, `POST`). */
+  readonly method: string;
+  /** Normalized path template (e.g. `/v1/items/{id}`, `/v1/events`). */
+  readonly template: string;
+  /** Optional lowercase hostname scope. */
+  readonly host?: string | undefined;
+  /**
+   * `public`: clean non-hot browsers on public reads (zero per-user warmup);
+   * `browser`: clean non-hot browsers with Fetch Metadata (zero per-user warmup, respects `requireAuth`);
+   * `client`: requires an active server-vetted `ClientLeaseDirective`.
+   */
+  readonly scope: "public" | "browser" | "client";
+  /** When true, anonymous callers may not take this local template policy. */
+  readonly requireAuth: boolean;
+  /** Body pre-screen mode for non-GET/HEAD requests. */
+  readonly inspectBody: "none" | "screen";
+  /** Local object-ID validation mode for parameterized routes. */
+  readonly checkIds: "none" | "media" | "strict";
+  /** When true, extract resource IDs from 2xx JSON/HTML responses into local isolate memory. */
+  readonly extractIds: boolean;
+  /** Max local requests per minute per peer IP before escalating to Lookout Edge. */
+  readonly maxRpmPerIp: number;
+  /** Seconds this route template policy remains valid locally. */
+  readonly ttlSec: number;
 }
 
 export interface ObserveDirective {
@@ -82,6 +130,10 @@ export type EvaluateWireResponse =
       readonly observe?: ObserveDirective | undefined;
       /** Optional short-TTL local fast-path lease issued by Lookout Edge. */
       readonly lease?: LeaseDirective | undefined;
+      /** Optional session-scoped client lease valid across approved route templates. */
+      readonly clientLease?: ClientLeaseDirective | undefined;
+      /** Optional server-verified clean route template policy. */
+      readonly templatePolicy?: TemplatePolicyDirective | undefined;
       /** When true, immediately evict all local leases for this client IP. */
       readonly invalidatePeerIp?: boolean | undefined;
     }
@@ -103,4 +155,17 @@ export interface ObserveWireRequest {
   readonly status: number;
   readonly contentType?: string | undefined;
   readonly seenIds?: readonly string[] | undefined;
+}
+
+export interface SyncWireRequest {
+  readonly v: 1;
+  readonly localAllows: number;
+  readonly knownPolicyVersion?: number | undefined;
+}
+
+export interface SyncWireResponse {
+  readonly v: 1;
+  readonly policyVersion: number;
+  readonly hotIpHashes?: readonly string[] | undefined;
+  readonly templates?: readonly TemplatePolicyDirective[] | undefined;
 }
