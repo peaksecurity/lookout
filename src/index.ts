@@ -5,6 +5,7 @@ export {
   type LookoutConfig,
   type LookoutEvaluation,
 } from "./client";
+export { uaFamilyHash } from "./gate";
 export type {
   ClientCapabilities,
   ClientLeaseDirective,

@@ -85,35 +85,27 @@ const sensitiveQueryNames = new Set([
   "env",
 ]);
 
-const tamperBodyKeys = new Set([
-  "__proto__",
-  "prototype",
-  "constructor",
-  "$type",
-  "role",
-  "roles",
-  "is_admin",
-  "isadmin",
+const privilegedRoleValues = new Set([
   "admin",
-  "is_superuser",
-  "issuperuser",
+  "superadmin",
   "superuser",
-  "permissions",
-  "tier",
-  "plan",
-  "price",
-  "amount",
-  "discount",
-  "balance",
-  "credits",
-  "total",
-  "quantity",
-  "verified",
-  "email_verified",
-  "emailverified",
-  "subscription_status",
-  "subscriptionstatus",
+  "root",
+  "owner",
+  "staff",
+  "system",
 ]);
+
+const privilegeKeyRe =
+  /^(?:role|roles|user_role|userrole|org_role|orgrole|account_role|isadmin|is_admin|admin|is_superuser|issuperuser|superuser|privilege|privileges|permission|permissions|access_level|accesslevel|is_staff|isstaff|tier_override)$/i;
+
+const moneyOrQtyKeyRe =
+  /(?:^|_)(?:price|unitprice|unit_price|amount|total|cost|fee|subtotal|discount|discountpercent|discount_percent|qty|quantity)(?:$|_)/i;
+
+const nosqlOpKeyRe = /^\$(?:ne|gt|gte|lt|lte|regex|where|in|nin)$/i;
+
+const uploadFilenameKeyRe = /^(?:filename|file_name|fileName)$/i;
+const uploadExtScreenRe =
+  /\.(?:php[3457]?|phtml|phar|jsp|jspx|aspx?|ashx|cgi|sh)(?:\.(?:jpe?g|png|gif|webp|pdf|txt)|;|\x00|%00|$)/i;
 
 const bodyIdKeyRe =
   /^(?:id|uuid|tenant|org|account|user|owner|project|order|invoice|workspace|thread|ticket|document|file|record|target|customer|member|team|profile|billing|payment|subscription|export|webhook|report|key|token)(?:_?id|_?uuid)?$/i;
@@ -309,7 +301,7 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
     if (
       k === "id" ||
       k.endsWith("_id") ||
-      k.endsWith("id") ||
+      /[a-z0-9]Id$/.test(key) ||
       k === "uuid" ||
       k === "tenant" ||
       k === "org" ||
@@ -448,6 +440,47 @@ export function screenHeadersAndQuery(request: Request, rawUrl: string): boolean
   return true;
 }
 
+function isPrivilegedTamperValue(
+  key: string,
+  val: unknown,
+  isChatMessageObj: boolean,
+): boolean {
+  if (
+    key.toLowerCase() === "role" &&
+    typeof val === "string" &&
+    val.trim().toLowerCase() === "system" &&
+    isChatMessageObj
+  ) {
+    return false;
+  }
+  if (val === true) return true;
+  if (typeof val === "string") {
+    const lv = val.trim().toLowerCase();
+    return lv === "*" || lv === "true" || privilegedRoleValues.has(lv);
+  }
+  if (Array.isArray(val)) {
+    return val.some(
+      (item) =>
+        typeof item === "string" &&
+        (item.trim() === "*" || privilegedRoleValues.has(item.trim().toLowerCase())),
+    );
+  }
+  return false;
+}
+
+function isSuspiciousNumericTamper(key: string, val: unknown): boolean {
+  const numeric =
+    typeof val === "number"
+      ? val
+      : typeof val === "string" && /^-?\d+(?:\.\d+)?$/.test(val.trim())
+        ? Number(val.trim())
+        : Number.NaN;
+  if (!Number.isFinite(numeric)) return false;
+  const isDiscount = /discount/i.test(key);
+  const isQty = /(?:^|_)(?:qty|quantity)(?:$|_)/i.test(key);
+  return numeric < 0 || (isQty && numeric === 0) || (isDiscount && numeric > 95);
+}
+
 export function screenAndExtractBody(
   request: Request,
   rawBody: string | undefined,
@@ -456,10 +489,20 @@ export function screenAndExtractBody(
   if (request.method === "GET" || request.method === "HEAD") {
     return { clean: true, bodyIds: [], hasBoundaryId: false };
   }
+  const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+  if (ct.includes("xml") || ct.includes("multipart") || ct.includes("graphql")) {
+    return { clean: false, bodyIds: [], hasBoundaryId: false };
+  }
+  if (inspectBody === "none") {
+    if (rawBody && (rawBody.trimStart().startsWith("<") || quickRawBodyRe.test(rawBody))) {
+      return { clean: false, bodyIds: [], hasBoundaryId: false };
+    }
+    return { clean: true, bodyIds: [], hasBoundaryId: false };
+  }
   if (rawBody === undefined) {
-    // Unread/large/binary/multipart body -> let server decide when screening is required.
+    // Unread/large/binary body when screening is required -> let server decide.
     return {
-      clean: inspectBody === "none" && request.body === null,
+      clean: request.body === null,
       bodyIds: [],
       hasBoundaryId: false,
     };
@@ -468,23 +511,13 @@ export function screenAndExtractBody(
     return { clean: true, bodyIds: [], hasBoundaryId: false };
   }
 
-  const ct = (request.headers.get("content-type") ?? "").toLowerCase();
   const trimmed = rawBody.trimStart();
-  if (
-    ct.includes("xml") ||
-    ct.includes("multipart") ||
-    ct.includes("graphql") ||
-    trimmed.startsWith("<")
-  ) {
+  if (trimmed.startsWith("<")) {
     return { clean: false, bodyIds: [], hasBoundaryId: false };
   }
 
   if (quickRawBodyRe.test(rawBody)) {
     return { clean: false, bodyIds: [], hasBoundaryId: false };
-  }
-
-  if (inspectBody === "none") {
-    return { clean: true, bodyIds: [], hasBoundaryId: false };
   }
 
   const bodyIds: string[] = [];
@@ -509,19 +542,50 @@ export function screenAndExtractBody(
       }
       if (typeof node !== "object") return;
       if (Array.isArray(node)) {
-        if (node.length > 64) {
+        if (node.length > 512) {
           clean = false;
           return;
         }
-        for (let i = 0; i < node.length; i += 1) {
+        const limit = Math.min(node.length, 64);
+        for (let i = 0; i < limit; i += 1) {
           walk(node[i], depth + 1);
           if (!clean) return;
         }
         return;
       }
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const record = node as Record<string, unknown>;
+      const isChatMessageObj =
+        "content" in record || "parts" in record || "text" in record;
+      for (const [k, v] of Object.entries(record)) {
         const lower = k.toLowerCase();
-        if (lower.startsWith("$") || tamperBodyKeys.has(lower)) {
+        if (
+          lower === "__proto__" ||
+          lower === "prototype" ||
+          (lower === "constructor" &&
+            typeof v === "object" &&
+            v !== null &&
+            Object.prototype.hasOwnProperty.call(v, "prototype")) ||
+          lower === "$type" ||
+          lower === "@type" ||
+          lower === "@class" ||
+          nosqlOpKeyRe.test(k)
+        ) {
+          clean = false;
+          return;
+        }
+        if (privilegeKeyRe.test(k) && isPrivilegedTamperValue(k, v, isChatMessageObj)) {
+          clean = false;
+          return;
+        }
+        if (moneyOrQtyKeyRe.test(k) && isSuspiciousNumericTamper(k, v)) {
+          clean = false;
+          return;
+        }
+        if (
+          uploadFilenameKeyRe.test(k) &&
+          typeof v === "string" &&
+          (/(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|\x00|%00/i.test(v) || uploadExtScreenRe.test(v))
+        ) {
           clean = false;
           return;
         }
@@ -565,7 +629,14 @@ export function screenAndExtractBody(
     const params = new URLSearchParams(rawBody);
     for (const [k, v] of params.entries()) {
       const lower = k.toLowerCase();
-      if (lower.startsWith("$") || tamperBodyKeys.has(lower) || injectionScreenRe.test(v)) {
+      if (
+        lower === "__proto__" ||
+        lower === "prototype" ||
+        nosqlOpKeyRe.test(k) ||
+        (privilegeKeyRe.test(k) && isPrivilegedTamperValue(k, v, false)) ||
+        (moneyOrQtyKeyRe.test(k) && isSuspiciousNumericTamper(k, v)) ||
+        injectionScreenRe.test(v)
+      ) {
         return { clean: false, bodyIds: [], hasBoundaryId: false };
       }
     }
@@ -598,12 +669,33 @@ function stableJwtSubFromAuthKey(authKey: string): string | undefined {
   return m?.[1]?.toLowerCase();
 }
 
+/**
+ * Stable 16-hex digest of a version-normalized User-Agent family so server-vetted
+ * native mobile/desktop clients match across OS/app point releases without
+ * embedding any client or scanner allowlists in the SDK.
+ */
+export function uaFamilyHash(ua: string | null | undefined): string | undefined {
+  if (!ua) return undefined;
+  const trimmed = ua.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/\d+(?:[._-]\d+)*/g, "#")
+    .replace(/\s+/g, " ")
+    .slice(0, 96);
+  return sha256Hex(normalized, 16);
+}
+
 export interface LocalGateState {
   isSyncedHotIp(peerIp: string | undefined): boolean;
+  isTrustedUa(ua: string | null | undefined): boolean;
+  storeTrustedUaHash(hash: string): void;
+  hasTemplates(): boolean;
   applySync(
     policyVersion: number,
     hotIpHashes?: readonly string[],
     templates?: readonly TemplatePolicyDirective[],
+    trustedUaHashes?: readonly string[],
     now?: number,
   ): void;
   knownPolicyVersion(): number;
@@ -674,11 +766,13 @@ const MAX_RATE_IPS = 4_096;
 const MAX_MUTATION_KEYS = 1_024;
 const MAX_CLIENT_LEASE_TTL_SEC = 900;
 const MAX_CLIENT_LEASE_HITS = 1_000;
-const MAX_TEMPLATE_TTL_SEC = 900;
+const MAX_TEMPLATE_TTL_SEC = 1_800;
+const MAX_TRUSTED_UA_HASHES = 256;
 
 export function createLocalGateState(): LocalGateState {
   let policyVersion = 0;
   let syncedHotIpHashes = new Set<string>();
+  let trustedUaHashes = new Set<string>();
   const clientLeases = new Map<string, StoredClientLease>();
   const peerClientKeys = new Map<string, Set<string>>();
   const templates = new Map<string, StoredTemplatePolicy>();
@@ -747,15 +841,44 @@ export function createLocalGateState(): LocalGateState {
       return syncedHotIpHashes.has(sha256Hex(peerIp, 16));
     },
 
+    isTrustedUa(ua: string | null | undefined): boolean {
+      if (!ua || trustedUaHashes.size === 0) return false;
+      const h = uaFamilyHash(ua);
+      return h !== undefined && trustedUaHashes.has(h);
+    },
+
+    storeTrustedUaHash(hash: string): void {
+      if (!hash || trustedUaHashes.has(hash)) return;
+      if (trustedUaHashes.size >= MAX_TRUSTED_UA_HASHES) {
+        const oldest = trustedUaHashes.values().next().value;
+        if (oldest !== undefined) trustedUaHashes.delete(oldest);
+      }
+      trustedUaHashes.add(hash);
+    },
+
+    hasTemplates(): boolean {
+      return templates.size > 0;
+    },
+
     applySync(
       nextVersion: number,
       hotIpHashes?: readonly string[],
       nextTemplates?: readonly TemplatePolicyDirective[],
+      nextTrustedUaHashes?: readonly string[],
       now = Date.now(),
     ): void {
       if (nextVersion > policyVersion) policyVersion = nextVersion;
       if (hotIpHashes) {
         syncedHotIpHashes = new Set(hotIpHashes);
+      }
+      if (nextTrustedUaHashes) {
+        const merged = new Set(trustedUaHashes);
+        for (const h of nextTrustedUaHashes) {
+          if (!h) continue;
+          if (merged.size >= MAX_TRUSTED_UA_HASHES) break;
+          merged.add(h);
+        }
+        trustedUaHashes = merged;
       }
       if (nextTemplates) {
         for (const tpl of nextTemplates) {

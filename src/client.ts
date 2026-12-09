@@ -126,7 +126,10 @@ const CB_WINDOW_SIZE = 20;
 const CB_MIN_SAMPLES = 10;
 const CB_ERROR_RATE_THRESHOLD = 0.4;
 const CB_WINDOW_IDLE_RESET_MS = 30_000;
-const SYNC_INTERVAL_MS = 60_000;
+const AUTH_ERROR_COOLDOWN_MS = 300_000;
+const SYNC_INTERVAL_MS = 300_000;
+const SYNC_JITTER_MS = 60_000;
+const BOOTSTRAP_RETRY_MS = 30_000;
 const DEFAULT_STRIP_HEADERS = ["x-lookout-assessor-token", "x-edge-assessor-token"] as const;
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -300,6 +303,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   let pendingLocalAllows = 0;
   let lastSyncAt = 0;
   let syncInFlight = false;
+  const syncJitterMs = Math.floor(Math.random() * SYNC_JITTER_MS);
 
   function isEnabled(): boolean {
     if (typeof config.enabled === "function") return config.enabled();
@@ -334,11 +338,16 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     if (!ok) recentFailureCount += 1;
   }
 
-  function openCircuit(now: number): void {
-    circuitOpenUntil = now + cbCooldownMs;
+  function openCircuit(now: number, cooldownMs = cbCooldownMs): void {
+    circuitOpenUntil = now + cooldownMs;
     halfOpenInFlight = false;
     consecutiveFailures = 0;
     resetOutcomeWindow();
+  }
+
+  function recordAuthFailure(error: unknown): void {
+    openCircuit(Date.now(), Math.max(cbCooldownMs, AUTH_ERROR_COOLDOWN_MS));
+    config.onError?.(error);
   }
 
   function recordFailure(error: unknown, isHalfOpenProbe: boolean): void {
@@ -468,12 +477,15 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     waitUntil?: (promise: Promise<unknown>) => void,
     forceBootstrap = false,
   ): void {
+    const intervalMs = gate.hasTemplates()
+      ? SYNC_INTERVAL_MS + syncJitterMs
+      : BOOTSTRAP_RETRY_MS;
     if (
       !localCacheEnabled ||
       syncInFlight ||
       circuitOpenUntil > now ||
       (!forceBootstrap &&
-        (pendingLocalAllows <= 0 || now - lastSyncAt < SYNC_INTERVAL_MS))
+        (pendingLocalAllows <= 0 || now - lastSyncAt < intervalMs))
     ) {
       return;
     }
@@ -502,10 +514,18 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           },
           observeTimeoutMs,
         );
-        if (res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          recordAuthFailure(new Error(`Lookout sync HTTP ${res.status}`));
+        } else if (res.ok) {
           const data = (await res.json()) as SyncWireResponse;
           if (data && data.v === 1 && typeof data.policyVersion === "number") {
-            gate.applySync(data.policyVersion, data.hotIpHashes, data.templates, Date.now());
+            gate.applySync(
+              data.policyVersion,
+              data.hotIpHashes,
+              data.templates,
+              data.trustedUaHashes,
+              Date.now(),
+            );
           }
         }
       } catch {
@@ -619,26 +639,44 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         ? gate.matchTemplatePolicy(method, norm.host, norm.template, now)
         : undefined;
 
-      const transportClean =
+      const protocolClean =
         !meta.transport ||
-        ((meta.transport.botScore === undefined ||
-          meta.transport.botScore >= 30 ||
-          Boolean(meta.transport.verifiedBot)) &&
-          meta.transport.httpProtocol !== "HTTP/1.0" &&
+        (meta.transport.httpProtocol !== "HTTP/1.0" &&
           meta.transport.tlsVersion !== "TLSv1" &&
           meta.transport.tlsVersion !== "TLSv1.1");
+      const botScore = meta.transport?.botScore;
+      const isDeterministicBot =
+        botScore === 1 &&
+        !meta.transport?.verifiedBot &&
+        !meta.transport?.corporateProxy;
+      const browserTransportClean =
+        protocolClean &&
+        (botScore === undefined ||
+          botScore >= 25 ||
+          Boolean(meta.transport?.verifiedBot) ||
+          Boolean(meta.transport?.corporateProxy));
+      const authTransportClean = protocolClean && !isDeterministicBot;
 
       const browserDirectEligible =
         matchedPolicy !== undefined &&
-        transportClean &&
+        browserTransportClean &&
         ((matchedPolicy.scope === "public" && isCleanPublicBrowserHeaders(request.headers)) ||
-          (matchedPolicy.scope === "browser" && isCleanBrowserWithFetchMeta(request.headers)));
+          ((matchedPolicy.scope === "browser" || matchedPolicy.scope === "auth") &&
+            isCleanBrowserWithFetchMeta(request.headers)));
+
+      const authDirectEligible =
+        matchedPolicy !== undefined &&
+        matchedPolicy.scope === "auth" &&
+        authKey !== "anon" &&
+        authTransportClean &&
+        gate.isTrustedUa(request.headers.get("user-agent"));
 
       const hasClientLease =
         matchedPolicy !== undefined &&
-        transportClean &&
         (browserDirectEligible ||
-          (peerIp !== undefined &&
+          authDirectEligible ||
+          (authTransportClean &&
+            peerIp !== undefined &&
             gate.peekClientLease(peerIp, authKey, uaHash, now) !== undefined));
 
       let bodyIds: readonly string[] = [];
@@ -686,6 +724,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       ) {
         if (
           browserDirectEligible ||
+          authDirectEligible ||
           (peerIp !== undefined && gate.consumeClientLease(peerIp, authKey, uaHash, now))
         ) {
           if (allIds.length > 0 && authKey !== "anon") {
@@ -749,6 +788,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         },
         timeoutMs,
       );
+      if (res.status === 401 || res.status === 403) {
+        recordAuthFailure(new Error(`Lookout evaluate HTTP ${res.status}`));
+        return { action: "allow" };
+      }
       if (!res.ok) {
         recordFailure(new Error(`Lookout evaluate HTTP ${res.status}`), isHalfOpenProbe);
         return { action: "allow" };
@@ -827,10 +870,16 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       if (wire.templatePolicy) {
         gate.storeTemplatePolicy(wire.templatePolicy, postNow);
       }
+      if (wire.trustedUaHash) {
+        gate.storeTrustedUaHash(wire.trustedUaHash);
+      }
       if (requestIdsForRecord.length > 0 && authKey !== "anon") {
         gate.recordAccessedIds(peerIp, authKey, requestIdsForRecord, postNow);
       }
-      if (gate.knownPolicyVersion() === 0 && lastSyncAt === 0) {
+      if (
+        lastSyncAt === 0 ||
+        (!gate.hasTemplates() && postNow - lastSyncAt >= BOOTSTRAP_RETRY_MS)
+      ) {
         maybeScheduleSync(postNow, meta.waitUntil, true);
       }
     }

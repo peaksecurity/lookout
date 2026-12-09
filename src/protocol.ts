@@ -88,9 +88,10 @@ export interface TemplatePolicyDirective {
   /**
    * `public`: clean non-hot browsers on public reads (zero per-user warmup);
    * `browser`: clean non-hot browsers with Fetch Metadata (zero per-user warmup, respects `requireAuth`);
+   * `auth`: clean non-hot authenticated browsers or server-vetted non-browser client families (zero per-user warmup, requires auth);
    * `client`: requires an active server-vetted `ClientLeaseDirective`.
    */
-  readonly scope: "public" | "browser" | "client";
+  readonly scope: "public" | "browser" | "auth" | "client";
   /** When true, anonymous callers may not take this local template policy. */
   readonly requireAuth: boolean;
   /** Body pre-screen mode for non-GET/HEAD requests. */
@@ -134,6 +135,8 @@ export type EvaluateWireResponse =
       readonly clientLease?: ClientLeaseDirective | undefined;
       /** Optional server-verified clean route template policy. */
       readonly templatePolicy?: TemplatePolicyDirective | undefined;
+      /** Optional server-vetted non-browser client UA-family digest. */
+      readonly trustedUaHash?: string | undefined;
       /** When true, immediately evict all local leases for this client IP. */
       readonly invalidatePeerIp?: boolean | undefined;
     }
@@ -168,4 +171,5 @@ export interface SyncWireResponse {
   readonly policyVersion: number;
   readonly hotIpHashes?: readonly string[] | undefined;
   readonly templates?: readonly TemplatePolicyDirective[] | undefined;
+  readonly trustedUaHashes?: readonly string[] | undefined;
 }
