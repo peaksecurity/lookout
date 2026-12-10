@@ -199,22 +199,18 @@ async function readStreamBounded(
   }
 }
 
-function isInspectableBody(request: Request, maxBytes: number): boolean {
+function isInspectableContentType(request: Request): boolean {
   if (request.method === "GET" || request.method === "HEAD" || request.body === null) {
     return false;
   }
   const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-  const inspectable =
+  return (
     contentType.includes("json") ||
     contentType.includes("x-www-form-urlencoded") ||
     contentType.includes("graphql") ||
     contentType.includes("xml") ||
-    contentType.includes("text/plain");
-  if (!inspectable) return false;
-  const rawLen = request.headers.get("content-length");
-  if (rawLen === null) return true;
-  const contentLength = Number(rawLen);
-  return !Number.isFinite(contentLength) || contentLength <= maxBytes;
+    contentType.includes("text/plain")
+  );
 }
 
 function buildIpLeaseKey(
@@ -303,6 +299,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   let pendingLocalAllows = 0;
   let lastSyncAt = 0;
   let syncInFlight = false;
+  let hasCompletedSync = false;
   const syncJitterMs = Math.floor(Math.random() * SYNC_JITTER_MS);
 
   function isEnabled(): boolean {
@@ -477,9 +474,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     waitUntil?: (promise: Promise<unknown>) => void,
     forceBootstrap = false,
   ): void {
-    const intervalMs = gate.hasTemplates()
-      ? SYNC_INTERVAL_MS + syncJitterMs
-      : BOOTSTRAP_RETRY_MS;
+    const intervalMs =
+      hasCompletedSync && gate.hasTemplates()
+        ? SYNC_INTERVAL_MS + syncJitterMs
+        : BOOTSTRAP_RETRY_MS;
     if (
       !localCacheEnabled ||
       syncInFlight ||
@@ -519,6 +517,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         } else if (res.ok) {
           const data = (await res.json()) as SyncWireResponse;
           if (data && data.v === 1 && typeof data.policyVersion === "number") {
+            hasCompletedSync = true;
             gate.applySync(
               data.policyVersion,
               data.hotIpHashes,
@@ -611,14 +610,31 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     // Read inspectable request body once (shared by local template pre-screen and remote fallback).
     let rawBody: string | undefined = bodyText;
     let bodyReadAttempted = bodyText !== undefined;
+    let bodyWasTruncated = false;
     const ensureRawBody = async (): Promise<string | undefined> => {
       if (bodyReadAttempted) return rawBody;
       bodyReadAttempted = true;
-      if (inspectBodiesEnabled && isInspectableBody(request, maxInspectBodyBytes)) {
+      if (inspectBodiesEnabled && isInspectableContentType(request)) {
         try {
+          const rawLen = request.headers.get("content-length");
+          const declaredLen = rawLen !== null ? Number(rawLen) : Number.NaN;
+          const declaredOverLimit =
+            Number.isFinite(declaredLen) && declaredLen > maxInspectBodyBytes;
           const clonedBody = request.clone().body;
           if (clonedBody) {
-            rawBody = await readStreamBounded(clonedBody, maxInspectBodyBytes, false);
+            const read = await readStreamBounded(
+              clonedBody,
+              maxInspectBodyBytes + 1,
+              true,
+            );
+            if (read !== undefined) {
+              if (declaredOverLimit || read.length > maxInspectBodyBytes) {
+                bodyWasTruncated = true;
+                rawBody = read.slice(0, maxInspectBodyBytes);
+              } else {
+                rawBody = read;
+              }
+            }
           }
         } catch {
           rawBody = undefined;
@@ -664,17 +680,18 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           ((matchedPolicy.scope === "browser" || matchedPolicy.scope === "auth") &&
             isCleanBrowserWithFetchMeta(request.headers)));
 
-      const authDirectEligible =
+      const trustedNativeEligible =
         matchedPolicy !== undefined &&
-        matchedPolicy.scope === "auth" &&
-        authKey !== "anon" &&
         authTransportClean &&
-        gate.isTrustedUa(request.headers.get("user-agent"));
+        gate.isTrustedUa(request.headers.get("user-agent")) &&
+        ((matchedPolicy.scope === "auth" && authKey !== "anon") ||
+          ((matchedPolicy.scope === "public" || !matchedPolicy.requireAuth) &&
+            (isReadMethod || matchedPolicy.inspectBody === "none")));
 
       const hasClientLease =
         matchedPolicy !== undefined &&
         (browserDirectEligible ||
-          authDirectEligible ||
+          trustedNativeEligible ||
           (authTransportClean &&
             peerIp !== undefined &&
             gate.peekClientLease(peerIp, authKey, uaHash, now) !== undefined));
@@ -688,6 +705,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           request,
           read,
           matchedPolicy?.inspectBody ?? "screen",
+          {
+            isAuthenticated: authKey !== "anon",
+            truncated: bodyWasTruncated,
+          },
         );
         bodyClean = screen.clean;
         bodyIds = screen.bodyIds;
@@ -699,6 +720,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       requestIdsForRecord = allIds;
       const hasBoundary = norm.hasBoundaryId || bodyHasBoundary;
       const idCheckMode = matchedPolicy?.checkIds ?? "strict";
+      const allowPublicHighEntropy =
+        matchedPolicy !== undefined &&
+        !matchedPolicy.requireAuth &&
+        matchedPolicy.scope === "public";
       const idEval = gate.evaluateLocalIds(
         peerIp,
         authKey,
@@ -706,6 +731,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         hasBoundary,
         idCheckMode,
         now,
+        allowPublicHighEntropy,
       );
       localIdHint = idEval.hint;
 
@@ -716,7 +742,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         bodyClean &&
         idEval.allowLocal &&
         screenHeadersAndQuery(request, request.url) &&
-        (!peerIp || gate.checkIpRate(peerIp, matchedPolicy.maxRpmPerIp, now)) &&
+        (!peerIp || gate.checkIpRate(peerIp, matchedPolicy.maxRpmPerIp, now, authKey)) &&
         (isReadMethod ||
           !peerIp ||
           matchedPolicy.inspectBody === "none" ||
@@ -724,7 +750,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       ) {
         if (
           browserDirectEligible ||
-          authDirectEligible ||
+          trustedNativeEligible ||
           (peerIp !== undefined && gate.consumeClientLease(peerIp, authKey, uaHash, now))
         ) {
           if (allIds.length > 0 && authKey !== "anon") {
@@ -755,7 +781,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     let body: string | undefined;
     if (inspectBodiesEnabled) {
       const read = await ensureRawBody();
-      if (read !== undefined) {
+      if (read !== undefined && !bodyWasTruncated) {
         body = sanitizeBodyForWire(request, read, redactBodyFields);
       }
     }
@@ -878,7 +904,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       }
       if (
         lastSyncAt === 0 ||
-        (!gate.hasTemplates() && postNow - lastSyncAt >= BOOTSTRAP_RETRY_MS)
+        ((!hasCompletedSync || !gate.hasTemplates()) && postNow - lastSyncAt >= BOOTSTRAP_RETRY_MS)
       ) {
         maybeScheduleSync(postNow, meta.waitUntil, true);
       }

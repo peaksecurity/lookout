@@ -38,7 +38,7 @@ const hexIdRe = /^[0-9a-f]{16,}$/i;
 const numericIdRe = /^-?\d+$/;
 const prefixedIdRe =
   /^(?:usr|user|org|tenant|inv|invoice|proj|project|doc|file|job|exp|ord|order|pay|tok|key|sess|acct|cust|sub|team|ws|wh|thr|thread|item|rec|msg|tkt)_[a-z0-9-]{2,64}$/i;
-const prefixedHighEntropyRe = /^[a-z][a-z0-9]{1,15}_([a-z0-9_-]{16,64})$/i;
+const prefixedHighEntropyRe = /^[a-z][a-z0-9]{1,15}_([a-z0-9_-]{10,64})$/i;
 const dateSegmentRe = /^\d{4}-\d{2}-\d{2}$/;
 const calendarYearRe = /^(?:199\d|20\d{2})$/;
 const mediaContainerSegRe =
@@ -117,8 +117,37 @@ const suspiciousOriginOrRefererRe =
 const injectionScreenRe =
   /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|focus|click)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|oast\.(?:pro|live|site|online|fun|me)|oastify\.com|interact\.sh|interactsh\.com|burpcollaborator\.net|canarytokens\.com|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/)+(?:all(?:\s|\/\*[^*]{0,32}\*\/)+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
 
-const quickRawBodyRe =
-  /(?:169\.254\.|metadata\.google|metadata\.goog|oast\.|oastify\.|interact\.sh|interactsh\.|burpcollaborator|<!entity|<!doctype|__proto__|rO0AB|phar:\/\/|gopher:\/\/|file:\/\/|<\s*script\b|union(?:\s|\/\*)|\/etc\/passwd|\$\{|\{\{)/i;
+const hardNonProseRe =
+  /(?:169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|oast\.(?:pro|live|site|online|fun|me)|oastify\.com|interact\.sh|interactsh\.com|burpcollaborator|canarytokens|<!entity\b|<!doctype\b[^>]*\[|__proto__|rO0AB[A-Za-z0-9+/=_-]{8,}|phar:\/\/|gopher:\/\/|file:\/\/|dict:\/\/|php:\/\/|expect:\/\/)/i;
+
+const truncatedBodyTamperRe =
+  /"(?:__proto__|prototype|\$(?:ne|gt|gte|lt|lte|regex|where|in|nin))"\s*:|"(?:isAdmin|is_admin|isSuperuser|is_superuser|isStaff|is_staff)"\s*:\s*true\b/i;
+
+const proseFieldKeyRe =
+  /^(?:content|prompts?|messages?|text|body|markdown|md|comment|description|notes?|code|snippet|document|article|post|reply|summary|bio|instructions|system_prompt|systemprompt|user_prompt|userprompt|input_text|inputtext|answer|question|transcript|utterance|excerpt|caption|feedback|conversation|turn|context|assistant|human|input|output|responses?|title|subject)$/i;
+
+function isNaturalLanguageProse(value: string): boolean {
+  if (value.length < 40) return false;
+  const words = value.trim().split(/\s+/);
+  if (words.length < 6) return false;
+  let alphaWords = 0;
+  for (const word of words) {
+    if (/^[a-z]{2,20}[.,!?;:'"()]*$/i.test(word)) {
+      alphaWords += 1;
+      if (alphaWords >= 5) return true;
+    }
+  }
+  return false;
+}
+
+function isBinaryMediaContentType(contentType: string): boolean {
+  return (
+    contentType.startsWith("audio/") ||
+    contentType.startsWith("video/") ||
+    contentType.startsWith("image/") ||
+    contentType.includes("application/octet-stream")
+  );
+}
 
 const uploadHeaders = ["content-disposition", "x-file-name", "x-filename"] as const;
 
@@ -151,6 +180,10 @@ export function isHighEntropyLocalId(value: string): boolean {
       isHighEntropyLocalId(suffix) ||
       (suffix.length >= 16 &&
         isOpaqueHighEntropySegment(suffix) &&
+        new Set(suffix.toLowerCase()).size >= 6) ||
+      (suffix.length >= 10 &&
+        /[a-z]/i.test(suffix) &&
+        (suffix.match(/\d/g) ?? []).length >= 2 &&
         new Set(suffix.toLowerCase()).size >= 6)
     ) {
       return true;
@@ -309,9 +342,20 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
       k === "user"
     ) {
       if (val.length > 0 && val.length <= 128) {
-        objectIds.push(val);
-        if (boundaryIdValues.has(val.toLowerCase()) || /^-\d+$/.test(val)) {
-          hasBoundaryId = true;
+        const lowerVal = val.toLowerCase();
+        const isBoundary = boundaryIdValues.has(lowerVal) || /^-\d+$/.test(val);
+        const looksLikeId =
+          isBoundary ||
+          numericIdRe.test(val) ||
+          uuidRe.test(val) ||
+          hexIdRe.test(val) ||
+          prefixedIdRe.test(val) ||
+          isOpaqueHighEntropySegment(val);
+        if (looksLikeId) {
+          objectIds.push(val);
+          if (isBoundary) {
+            hasBoundaryId = true;
+          }
         }
       }
     }
@@ -372,7 +416,13 @@ export function isCleanBrowserWithFetchMeta(headers: Headers): boolean {
   if (!ua.includes("Mozilla/5.0")) return false;
   if (!headers.get("accept-language")) return false;
   const sfs = (headers.get("sec-fetch-site") ?? "").toLowerCase();
-  if (sfs !== "none" && sfs !== "same-origin" && sfs !== "same-site") {
+  const hasBearerAuth = /^bearer\s+/i.test((headers.get("authorization") ?? "").trim());
+  if (
+    sfs !== "none" &&
+    sfs !== "same-origin" &&
+    sfs !== "same-site" &&
+    !(hasBearerAuth && (sfs === "cross-site" || sfs === ""))
+  ) {
     return false;
   }
   if (/headless|playwright|puppeteer|selenium|webdriver|phantomjs/i.test(ua)) {
@@ -386,7 +436,14 @@ export function isCleanPublicBrowserHeaders(headers: Headers): boolean {
   if (!ua.includes("Mozilla/5.0")) return false;
   if (!headers.get("accept-language")) return false;
   const sfs = (headers.get("sec-fetch-site") ?? "").toLowerCase();
-  if (sfs && sfs !== "none" && sfs !== "same-origin" && sfs !== "same-site") {
+  const sfm = (headers.get("sec-fetch-mode") ?? "").toLowerCase();
+  if (
+    sfs &&
+    sfs !== "none" &&
+    sfs !== "same-origin" &&
+    sfs !== "same-site" &&
+    !(sfs === "cross-site" && sfm === "navigate")
+  ) {
     return false;
   }
   if (/headless|playwright|puppeteer|selenium|webdriver|phantomjs/i.test(ua)) {
@@ -481,10 +538,16 @@ function isSuspiciousNumericTamper(key: string, val: unknown): boolean {
   return numeric < 0 || (isQty && numeric === 0) || (isDiscount && numeric > 95);
 }
 
+export interface BodyScreenOptions {
+  readonly isAuthenticated?: boolean | undefined;
+  readonly truncated?: boolean | undefined;
+}
+
 export function screenAndExtractBody(
   request: Request,
   rawBody: string | undefined,
   inspectBody: "none" | "screen",
+  options?: BodyScreenOptions,
 ): BodyScreenResult {
   if (request.method === "GET" || request.method === "HEAD") {
     return { clean: true, bodyIds: [], hasBoundaryId: false };
@@ -494,15 +557,16 @@ export function screenAndExtractBody(
     return { clean: false, bodyIds: [], hasBoundaryId: false };
   }
   if (inspectBody === "none") {
-    if (rawBody && (rawBody.trimStart().startsWith("<") || quickRawBodyRe.test(rawBody))) {
+    if (rawBody && (rawBody.trimStart().startsWith("<") || hardNonProseRe.test(rawBody))) {
       return { clean: false, bodyIds: [], hasBoundaryId: false };
     }
     return { clean: true, bodyIds: [], hasBoundaryId: false };
   }
   if (rawBody === undefined) {
-    // Unread/large/binary body when screening is required -> let server decide.
+    // Pure binary media bodies are never transmitted to the edge API; headers,
+    // query, and upload filename overrides are already screened locally.
     return {
-      clean: request.body === null,
+      clean: request.body === null || isBinaryMediaContentType(ct),
       bodyIds: [],
       hasBoundaryId: false,
     };
@@ -516,13 +580,26 @@ export function screenAndExtractBody(
     return { clean: false, bodyIds: [], hasBoundaryId: false };
   }
 
-  if (quickRawBodyRe.test(rawBody)) {
+  if (hardNonProseRe.test(rawBody)) {
     return { clean: false, bodyIds: [], hasBoundaryId: false };
+  }
+
+  if (options?.truncated) {
+    // Large JSON/text bodies (> maxInspectBodyBytes) are not sent on the wire;
+    // screen the leading chunk for high-confidence injection & tamper markers.
+    if (truncatedBodyTamperRe.test(rawBody)) {
+      return { clean: false, bodyIds: [], hasBoundaryId: false };
+    }
+    if (!options.isAuthenticated && matchesInjectionScreen(rawBody)) {
+      return { clean: false, bodyIds: [], hasBoundaryId: false };
+    }
+    return { clean: true, bodyIds: [], hasBoundaryId: false };
   }
 
   const bodyIds: string[] = [];
   const seenIds = new Set<string>();
   let hasBoundaryId = false;
+  const allowProse = Boolean(options?.isAuthenticated);
 
   if (ct.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
     let parsed: unknown;
@@ -532,11 +609,19 @@ export function screenAndExtractBody(
       return { clean: false, bodyIds: [], hasBoundaryId: false };
     }
     let clean = true;
-    const walk = (node: unknown, depth: number): void => {
+    const walk = (node: unknown, depth: number, inProseField: boolean): void => {
       if (!clean || depth > 6 || node === null || node === undefined) return;
       if (typeof node === "string") {
-        if (node.length <= 8_192 && matchesInjectionScreen(node)) {
-          clean = false;
+        if (node.length <= 8_192) {
+          if (hardNonProseRe.test(node)) {
+            clean = false;
+            return;
+          }
+          if (!(allowProse && inProseField && isNaturalLanguageProse(node))) {
+            if (matchesInjectionScreen(node)) {
+              clean = false;
+            }
+          }
         }
         return;
       }
@@ -548,7 +633,7 @@ export function screenAndExtractBody(
         }
         const limit = Math.min(node.length, 64);
         for (let i = 0; i < limit; i += 1) {
-          walk(node[i], depth + 1);
+          walk(node[i], depth + 1, inProseField);
           if (!clean) return;
         }
         return;
@@ -589,6 +674,7 @@ export function screenAndExtractBody(
           clean = false;
           return;
         }
+        const childProse = inProseField || proseFieldKeyRe.test(k);
         if (bodyIdKeyRe.test(k)) {
           if (typeof v === "string") {
             const val = v.trim();
@@ -613,15 +699,15 @@ export function screenAndExtractBody(
               hasBoundaryId = true;
             }
           } else if (v && typeof v === "object") {
-            walk(v, depth + 1);
+            walk(v, depth + 1, false);
           }
         } else {
-          walk(v, depth + 1);
+          walk(v, depth + 1, childProse);
         }
         if (!clean) return;
       }
     };
-    walk(parsed, 0);
+    walk(parsed, 0, false);
     return { clean, bodyIds, hasBoundaryId };
   }
 
@@ -745,8 +831,9 @@ export interface LocalGateState {
     hasBoundaryId: boolean,
     checkMode: "none" | "media" | "strict",
     now: number,
+    allowPublicHighEntropy?: boolean,
   ): { readonly allowLocal: boolean; readonly hint?: LocalIdHint | undefined };
-  checkIpRate(peerIp: string, maxRpm: number, now: number): boolean;
+  checkIpRate(peerIp: string, maxRpm: number, now: number, authKey?: string): boolean;
   checkMutationBurst(
     peerIp: string,
     method: string,
@@ -757,12 +844,13 @@ export interface LocalGateState {
 }
 
 const MAX_CLIENT_LEASES = 4_096;
-const MAX_TEMPLATES = 512;
+const MAX_TEMPLATES = 1_024;
 const MAX_SESSIONS = 2_048;
 const MAX_SESSION_IDS = 256;
 const MAX_IP_ID_OWNERS = 4_096;
 const IP_ID_TTL_MS = 120_000;
 const MAX_RATE_IPS = 4_096;
+const MAX_RATE_SESSIONS = 8_192;
 const MAX_MUTATION_KEYS = 1_024;
 const MAX_CLIENT_LEASE_TTL_SEC = 900;
 const MAX_CLIENT_LEASE_HITS = 1_000;
@@ -782,6 +870,7 @@ export function createLocalGateState(): LocalGateState {
     { updatedAt: number; authKeys: Set<string>; jwtSubs: Set<string>; hasAuthed: boolean }
   >();
   const ipRates = new Map<string, { windowStart: number; count: number }>();
+  const sessionRates = new Map<string, { windowStart: number; count: number }>();
   const mutationBursts = new Map<string, number[]>();
 
   function deleteClientLeaseKey(key: string): void {
@@ -867,7 +956,7 @@ export function createLocalGateState(): LocalGateState {
       nextTrustedUaHashes?: readonly string[],
       now = Date.now(),
     ): void {
-      if (nextVersion > policyVersion) policyVersion = nextVersion;
+      if (nextVersion > 0) policyVersion = nextVersion;
       if (hotIpHashes) {
         syncedHotIpHashes = new Set(hotIpHashes);
       }
@@ -883,6 +972,17 @@ export function createLocalGateState(): LocalGateState {
       if (nextTemplates) {
         for (const tpl of nextTemplates) {
           this.storeTemplatePolicy(tpl, now);
+        }
+      } else if (templates.size > 0) {
+        // Server confirmed our policy version is current: renew cached template TTLs.
+        for (const [key, rec] of templates) {
+          const ttlSec = Math.max(0, Math.min(rec.policy.ttlSec || MAX_TEMPLATE_TTL_SEC, MAX_TEMPLATE_TTL_SEC));
+          if (ttlSec > 0) {
+            templates.set(key, {
+              policy: rec.policy,
+              expiresAt: Math.max(rec.expiresAt, now + ttlSec * 1_000),
+            });
+          }
         }
       }
     },
@@ -1046,6 +1146,7 @@ export function createLocalGateState(): LocalGateState {
       hasBoundaryId: boolean,
       checkMode: "none" | "media" | "strict",
       now: number,
+      allowPublicHighEntropy = false,
     ): { readonly allowLocal: boolean; readonly hint?: LocalIdHint | undefined } {
       if (hasBoundaryId) {
         return { allowLocal: false };
@@ -1087,7 +1188,8 @@ export function createLocalGateState(): LocalGateState {
         }
 
         if (!seenBySelf) {
-          if (!isHighEntropyLocalId(raw) || authKey === "anon") {
+          const highEntropy = isHighEntropyLocalId(raw);
+          if (!highEntropy || (authKey === "anon" && !allowPublicHighEntropy)) {
             anyUnseenLowEntropy = true;
           }
         }
@@ -1108,7 +1210,27 @@ export function createLocalGateState(): LocalGateState {
       };
     },
 
-    checkIpRate(peerIp: string, maxRpm: number, now: number): boolean {
+    checkIpRate(peerIp: string, maxRpm: number, now: number, authKey?: string): boolean {
+      const isAuthed = Boolean(authKey && authKey !== "anon");
+      if (isAuthed) {
+        const sk = `${peerIp}\0${authKey}`;
+        let srec = sessionRates.get(sk);
+        if (!srec) {
+          if (sessionRates.size >= MAX_RATE_SESSIONS) {
+            const oldest = sessionRates.keys().next().value;
+            if (oldest !== undefined) sessionRates.delete(oldest);
+          }
+          srec = { windowStart: now, count: 0 };
+          sessionRates.set(sk, srec);
+        } else if (now - srec.windowStart >= 60_000) {
+          srec.windowStart = now;
+          srec.count = 0;
+        }
+        if (srec.count >= maxRpm) return false;
+        srec.count += 1;
+      }
+
+      const ipLimit = isAuthed ? Math.max(maxRpm * 4, 600) : maxRpm;
       let rec = ipRates.get(peerIp);
       if (!rec) {
         if (ipRates.size >= MAX_RATE_IPS) {
@@ -1121,7 +1243,7 @@ export function createLocalGateState(): LocalGateState {
         rec.windowStart = now;
         rec.count = 0;
       }
-      if (rec.count >= maxRpm) return false;
+      if (rec.count >= ipLimit) return false;
       rec.count += 1;
       return true;
     },
