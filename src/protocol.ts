@@ -104,6 +104,8 @@ export interface TemplatePolicyDirective {
   readonly maxRpmPerIp: number;
   /** Seconds this route template policy remains valid locally. */
   readonly ttlSec: number;
+  /** When true, any 4xx response on a locally allowed request is reported asynchronously. */
+  readonly reportOn4xx?: boolean | undefined;
 }
 
 export interface ObserveDirective {
@@ -151,6 +153,12 @@ export type EvaluateWireResponse =
       readonly body: string;
     };
 
+export interface LeasedErrorContext {
+  readonly method: string;
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
 export interface ObserveWireRequest {
   readonly v: 1;
   readonly decisionId: string;
@@ -158,6 +166,8 @@ export interface ObserveWireRequest {
   readonly status: number;
   readonly contentType?: string | undefined;
   readonly seenIds?: readonly string[] | undefined;
+  /** Present when reporting a 4xx security error from a locally leased request. */
+  readonly leasedError?: LeasedErrorContext | undefined;
 }
 
 export interface SyncWireRequest {

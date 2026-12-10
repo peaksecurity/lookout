@@ -12,6 +12,7 @@ export type {
   EvaluateWireRequest,
   EvaluateWireResponse,
   LeaseDirective,
+  LeasedErrorContext,
   LocalIdHint,
   LookoutRequestMeta,
   LookoutTransport,

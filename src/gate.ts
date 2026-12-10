@@ -772,11 +772,21 @@ export function uaFamilyHash(ua: string | null | undefined): string | undefined 
   return sha256Hex(normalized, 16);
 }
 
+export interface LocalErrorDecision {
+  readonly markHot: boolean;
+  readonly reportToEdge: boolean;
+  readonly read401Count: number;
+}
+
 export interface LocalGateState {
   isSyncedHotIp(peerIp: string | undefined): boolean;
+  hasSyncedHotIps(): boolean;
   isTrustedUa(ua: string | null | undefined): boolean;
-  storeTrustedUaHash(hash: string): void;
+  storeTrustedUaHash(hash: string): boolean;
   hasTemplates(): boolean;
+  exportTemplates(now?: number): readonly TemplatePolicyDirective[];
+  exportTrustedUaHashes(): readonly string[];
+  exportSyncedHotIpHashes(): readonly string[];
   applySync(
     policyVersion: number,
     hotIpHashes?: readonly string[],
@@ -804,7 +814,7 @@ export interface LocalGateState {
     uaHash: string,
     now: number,
   ): boolean;
-  storeTemplatePolicy(policy: TemplatePolicyDirective, now: number): void;
+  storeTemplatePolicy(policy: TemplatePolicyDirective, now: number): boolean;
   matchTemplatePolicy(
     method: string,
     host: string,
@@ -833,7 +843,21 @@ export interface LocalGateState {
     now: number,
     allowPublicHighEntropy?: boolean,
   ): { readonly allowLocal: boolean; readonly hint?: LocalIdHint | undefined };
-  checkIpRate(peerIp: string, maxRpm: number, now: number, authKey?: string): boolean;
+  checkIpRate(
+    peerIp: string,
+    maxRpm: number,
+    now: number,
+    authKey?: string,
+    uaHash?: string,
+  ): boolean;
+  recordLocalError(
+    peerIp: string | undefined,
+    method: string,
+    path: string,
+    status: number,
+    reportOn4xx: boolean,
+    now: number,
+  ): LocalErrorDecision;
   checkMutationBurst(
     peerIp: string,
     method: string,
@@ -851,11 +875,21 @@ const MAX_IP_ID_OWNERS = 4_096;
 const IP_ID_TTL_MS = 120_000;
 const MAX_RATE_IPS = 4_096;
 const MAX_RATE_SESSIONS = 8_192;
+const MAX_LOCAL_ERRORS = 4_096;
 const MAX_MUTATION_KEYS = 1_024;
 const MAX_CLIENT_LEASE_TTL_SEC = 900;
 const MAX_CLIENT_LEASE_HITS = 1_000;
 const MAX_TEMPLATE_TTL_SEC = 1_800;
 const MAX_TRUSTED_UA_HASHES = 256;
+
+interface LocalErrorBucket {
+  windowStart: number;
+  total4xx: number;
+  read401s: number;
+  authFailures: number;
+  notFoundPaths: Set<string>;
+  rejectedMethods: Set<string>;
+}
 
 export function createLocalGateState(): LocalGateState {
   let policyVersion = 0;
@@ -871,6 +905,7 @@ export function createLocalGateState(): LocalGateState {
   >();
   const ipRates = new Map<string, { windowStart: number; count: number }>();
   const sessionRates = new Map<string, { windowStart: number; count: number }>();
+  const localErrors = new Map<string, LocalErrorBucket>();
   const mutationBursts = new Map<string, number[]>();
 
   function deleteClientLeaseKey(key: string): void {
@@ -930,23 +965,48 @@ export function createLocalGateState(): LocalGateState {
       return syncedHotIpHashes.has(sha256Hex(peerIp, 16));
     },
 
+    hasSyncedHotIps(): boolean {
+      return syncedHotIpHashes.size > 0;
+    },
+
     isTrustedUa(ua: string | null | undefined): boolean {
       if (!ua || trustedUaHashes.size === 0) return false;
       const h = uaFamilyHash(ua);
       return h !== undefined && trustedUaHashes.has(h);
     },
 
-    storeTrustedUaHash(hash: string): void {
-      if (!hash || trustedUaHashes.has(hash)) return;
+    storeTrustedUaHash(hash: string): boolean {
+      if (!hash || trustedUaHashes.has(hash)) return false;
       if (trustedUaHashes.size >= MAX_TRUSTED_UA_HASHES) {
         const oldest = trustedUaHashes.values().next().value;
         if (oldest !== undefined) trustedUaHashes.delete(oldest);
       }
       trustedUaHashes.add(hash);
+      return true;
     },
 
     hasTemplates(): boolean {
       return templates.size > 0;
+    },
+
+    exportTemplates(now = Date.now()): readonly TemplatePolicyDirective[] {
+      const out: TemplatePolicyDirective[] = [];
+      for (const [key, rec] of templates) {
+        if (now >= rec.expiresAt) {
+          templates.delete(key);
+          continue;
+        }
+        out.push(rec.policy);
+      }
+      return out;
+    },
+
+    exportTrustedUaHashes(): readonly string[] {
+      return [...trustedUaHashes];
+    },
+
+    exportSyncedHotIpHashes(): readonly string[] {
+      return [...syncedHotIpHashes];
     },
 
     applySync(
@@ -1055,19 +1115,29 @@ export function createLocalGateState(): LocalGateState {
       return true;
     },
 
-    storeTemplatePolicy(policy: TemplatePolicyDirective, now: number): void {
+    storeTemplatePolicy(policy: TemplatePolicyDirective, now: number): boolean {
       const ttlSec = Math.max(0, Math.min(policy.ttlSec || 0, MAX_TEMPLATE_TTL_SEC));
-      if (!policy.method || !policy.template || ttlSec <= 0) return;
+      if (!policy.method || !policy.template || ttlSec <= 0) return false;
       const key = templateKey(
         policy.method,
         (policy.host ?? "").toLowerCase(),
         policy.template,
       );
-      if (!templates.has(key) && templates.size >= MAX_TEMPLATES) {
+      const prev = templates.get(key)?.policy;
+      const changed =
+        !prev ||
+        prev.scope !== policy.scope ||
+        prev.requireAuth !== policy.requireAuth ||
+        prev.inspectBody !== policy.inspectBody ||
+        prev.checkIds !== policy.checkIds ||
+        prev.extractIds !== policy.extractIds ||
+        Boolean(prev.reportOn4xx) !== Boolean(policy.reportOn4xx);
+      if (!prev && templates.size >= MAX_TEMPLATES) {
         const oldest = templates.keys().next().value;
         if (oldest !== undefined) templates.delete(oldest);
       }
       templates.set(key, { policy, expiresAt: now + ttlSec * 1_000 });
+      return changed;
     },
 
     matchTemplatePolicy(
@@ -1210,27 +1280,38 @@ export function createLocalGateState(): LocalGateState {
       };
     },
 
-    checkIpRate(peerIp: string, maxRpm: number, now: number, authKey?: string): boolean {
+    checkIpRate(
+      peerIp: string,
+      maxRpm: number,
+      now: number,
+      authKey?: string,
+      uaHash?: string,
+    ): boolean {
       const isAuthed = Boolean(authKey && authKey !== "anon");
-      if (isAuthed) {
-        const sk = `${peerIp}\0${authKey}`;
-        let srec = sessionRates.get(sk);
-        if (!srec) {
-          if (sessionRates.size >= MAX_RATE_SESSIONS) {
-            const oldest = sessionRates.keys().next().value;
-            if (oldest !== undefined) sessionRates.delete(oldest);
-          }
-          srec = { windowStart: now, count: 0 };
-          sessionRates.set(sk, srec);
-        } else if (now - srec.windowStart >= 60_000) {
-          srec.windowStart = now;
-          srec.count = 0;
+      const sessionKey = isAuthed
+        ? `${peerIp}\0a:${authKey}`
+        : `${peerIp}\0u:${uaHash ?? ""}`;
+      let srec = sessionRates.get(sessionKey);
+      if (!srec) {
+        if (sessionRates.size >= MAX_RATE_SESSIONS) {
+          const oldest = sessionRates.keys().next().value;
+          if (oldest !== undefined) sessionRates.delete(oldest);
         }
-        if (srec.count >= maxRpm) return false;
-        srec.count += 1;
+        srec = { windowStart: now, count: 0 };
+        sessionRates.set(sessionKey, srec);
+      } else if (now - srec.windowStart >= 60_000) {
+        srec.windowStart = now;
+        srec.count = 0;
       }
+      if (srec.count >= maxRpm) return false;
+      srec.count += 1;
 
-      const ipLimit = isAuthed ? Math.max(maxRpm * 4, 600) : maxRpm;
+      const ipLimit =
+        maxRpm <= 30
+          ? Math.max(maxRpm * 2, 40)
+          : isAuthed
+            ? Math.max(maxRpm * 4, 600)
+            : Math.max(maxRpm * 4, 480);
       let rec = ipRates.get(peerIp);
       if (!rec) {
         if (ipRates.size >= MAX_RATE_IPS) {
@@ -1246,6 +1327,83 @@ export function createLocalGateState(): LocalGateState {
       if (rec.count >= ipLimit) return false;
       rec.count += 1;
       return true;
+    },
+
+    recordLocalError(
+      peerIp: string | undefined,
+      method: string,
+      path: string,
+      status: number,
+      reportOn4xx: boolean,
+      now: number,
+    ): LocalErrorDecision {
+      if (!peerIp || status < 400 || status >= 500) {
+        return { markHot: false, reportToEdge: false, read401Count: 0 };
+      }
+      let bucket = localErrors.get(peerIp);
+      if (!bucket) {
+        if (localErrors.size >= MAX_LOCAL_ERRORS) {
+          const oldest = localErrors.keys().next().value;
+          if (oldest !== undefined) localErrors.delete(oldest);
+        }
+        bucket = {
+          windowStart: now,
+          total4xx: 0,
+          read401s: 0,
+          authFailures: 0,
+          notFoundPaths: new Set(),
+          rejectedMethods: new Set(),
+        };
+        localErrors.set(peerIp, bucket);
+      } else if (now - bucket.windowStart >= 60_000) {
+        bucket.windowStart = now;
+        bucket.total4xx = 0;
+        bucket.read401s = 0;
+        bucket.authFailures = 0;
+        bucket.notFoundPaths.clear();
+        bucket.rejectedMethods.clear();
+      }
+
+      const m = method.toUpperCase();
+      const isRead = m === "GET" || m === "HEAD";
+      if (isRead && status === 401) {
+        bucket.read401s += 1;
+        return {
+          markHot: bucket.read401s >= 6,
+          reportToEdge: false,
+          read401Count: bucket.read401s,
+        };
+      }
+
+      bucket.total4xx += 1;
+      if (reportOn4xx && !isRead) {
+        bucket.authFailures += 1;
+        return { markHot: true, reportToEdge: true, read401Count: bucket.read401s };
+      }
+      if (status === 401) {
+        bucket.authFailures += 1;
+        return { markHot: true, reportToEdge: true, read401Count: bucket.read401s };
+      }
+      if (status === 403) {
+        bucket.authFailures += 1;
+        const escalate = !isRead || bucket.authFailures >= 2;
+        return { markHot: escalate, reportToEdge: escalate, read401Count: bucket.read401s };
+      }
+      if (status === 404) {
+        if (bucket.notFoundPaths.size < 16) bucket.notFoundPaths.add(path);
+        const escalate = bucket.notFoundPaths.size >= 2;
+        return { markHot: escalate, reportToEdge: escalate, read401Count: bucket.read401s };
+      }
+      if (status === 405 && !isRead) {
+        if (bucket.rejectedMethods.size < 8) bucket.rejectedMethods.add(m);
+        const escalate = bucket.rejectedMethods.size >= 2;
+        return { markHot: escalate, reportToEdge: escalate, read401Count: bucket.read401s };
+      }
+      return {
+        markHot: bucket.total4xx >= 3,
+        reportToEdge: false,
+        read401Count: bucket.read401s,
+      };
     },
 
     checkMutationBurst(

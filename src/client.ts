@@ -19,6 +19,7 @@ import type {
   ObserveWireRequest,
   SyncWireRequest,
   SyncWireResponse,
+  TemplatePolicyDirective,
 } from "./protocol";
 import {
   buildSafeScriptComment,
@@ -68,6 +69,8 @@ export interface LookoutConfig {
   readonly skipPaths?: readonly string[] | undefined;
   /** Enable server-governed local fast-path leases and template caching. Default: true. */
   readonly localCache?: boolean | undefined;
+  /** Share synced policy snapshots across isolates in the same edge PoP via Cache API when available. Default: true. */
+  readonly edgeCache?: boolean | undefined;
   /** Instant local kill switch. Set `false` or return `false` to pass all traffic through. */
   readonly enabled?: boolean | (() => boolean) | undefined;
   /** Custom Fetch implementation (e.g. Cloudflare Service Binding or test harness). */
@@ -85,6 +88,7 @@ export interface LookoutEvaluation {
   readonly leased?: boolean | undefined;
   readonly leaseKey?: string | undefined;
   readonly extractLocalIds?: boolean | undefined;
+  readonly reportOn4xx?: boolean | undefined;
   readonly localAuthKey?: string | undefined;
 }
 
@@ -114,6 +118,26 @@ interface LocalLeaseEntry {
   readonly stripHeaders?: readonly string[] | undefined;
 }
 
+interface EdgeCacheLike {
+  match(request: Request): Promise<Response | undefined>;
+  put(request: Request, response: Response): Promise<void>;
+  delete(request: Request): Promise<boolean>;
+}
+
+interface EdgeCacheStorageLike {
+  open(cacheName: string): Promise<EdgeCacheLike>;
+}
+
+interface CachedEdgePolicy {
+  readonly v: 1;
+  readonly fetchedAt: number;
+  readonly ttlSec: number;
+  readonly policyVersion: number;
+  readonly hotIpHashes?: readonly string[] | undefined;
+  readonly templates?: readonly TemplatePolicyDirective[] | undefined;
+  readonly trustedUaHashes?: readonly string[] | undefined;
+}
+
 const MAX_LOCAL_DELAY_MS = 5_000;
 const MAX_EXTRACT_BODY_BYTES = 131_072;
 const MAX_LOCAL_LEASES = 2_048;
@@ -122,15 +146,36 @@ const MAX_LEASE_HITS = 32;
 const MAX_HOT_PEER_IPS = 1_024;
 const HOT_PEER_IP_TTL_MS = 60_000;
 const ERROR_LEASE_COOLDOWN_MS = 30_000;
+const AUTH_ERROR_LEASE_COOLDOWN_MS = 120_000;
 const CB_WINDOW_SIZE = 20;
 const CB_MIN_SAMPLES = 10;
 const CB_ERROR_RATE_THRESHOLD = 0.4;
 const CB_WINDOW_IDLE_RESET_MS = 30_000;
 const AUTH_ERROR_COOLDOWN_MS = 300_000;
-const SYNC_INTERVAL_MS = 300_000;
+const SYNC_INTERVAL_MS = 600_000;
+const HOT_SYNC_INTERVAL_MS = 120_000;
 const SYNC_JITTER_MS = 60_000;
+const EDGE_CACHE_READ_MS = 60_000;
+const EDGE_CACHE_JITTER_MS = 15_000;
+const EDGE_CACHE_QUIET_TTL_SEC = 300;
+const EDGE_CACHE_HOT_TTL_SEC = 45;
+const EDGE_CACHE_WRITE_THROTTLE_MS = 15_000;
+const EDGE_CACHE_NAME = "lookout:policy:v1";
 const BOOTSTRAP_RETRY_MS = 30_000;
 const DEFAULT_STRIP_HEADERS = ["x-lookout-assessor-token", "x-edge-assessor-token"] as const;
+
+function originFromUrl(rawUrl: string): string | undefined {
+  const m = /^(https?:\/\/[^/?#]+)/i.exec(rawUrl);
+  return m?.[1];
+}
+
+function pathnameFromUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).pathname;
+  } catch {
+    return "/";
+  }
+}
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -272,8 +317,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const augmentScannerBundles = config.augmentScannerBundles ?? false;
   const skipPaths = config.skipPaths ?? [];
   const localCacheEnabled = config.localCache ?? true;
+  const edgeCacheEnabled = config.edgeCache ?? true;
   const fetchImpl = config.fetch ?? ((input, init) => fetch(input, init));
   const authHeader = `Bearer ${config.apiKey.trim()}`;
+  const policyCacheKey = sha256Hex(`lookout:policy:v1:${endpoint}:${config.apiKey.trim()}`, 24);
   const capabilities: ClientCapabilities = {
     conditionalObserve: true,
     localLease: localCacheEnabled,
@@ -300,7 +347,141 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   let lastSyncAt = 0;
   let syncInFlight = false;
   let hasCompletedSync = false;
+  let lastOrigin: string | undefined;
+  let lastEdgeHydrateAt = 0;
+  let edgeHydratePromise: Promise<boolean> | undefined;
+  let lastEdgeWriteAt = 0;
+  let cachedEdgeStorage: EdgeCacheStorageLike | undefined;
+  let cachedEdgeCachePromise: Promise<EdgeCacheLike | undefined> | undefined;
   const syncJitterMs = Math.floor(Math.random() * SYNC_JITTER_MS);
+  const edgeReadJitterMs = Math.floor(Math.random() * EDGE_CACHE_JITTER_MS);
+
+  function getEdgeCacheStorage(): EdgeCacheStorageLike | undefined {
+    if (!edgeCacheEnabled || !localCacheEnabled) return undefined;
+    const maybe = (globalThis as { caches?: EdgeCacheStorageLike }).caches;
+    if (!maybe || typeof maybe.open !== "function") return undefined;
+    return maybe;
+  }
+
+  function resolveEdgeCache(): Promise<EdgeCacheLike | undefined> {
+    const storage = getEdgeCacheStorage();
+    if (!storage) return Promise.resolve(undefined);
+    if (cachedEdgeStorage === storage && cachedEdgeCachePromise) {
+      return cachedEdgeCachePromise;
+    }
+    cachedEdgeStorage = storage;
+    cachedEdgeCachePromise = storage.open(EDGE_CACHE_NAME).catch(() => undefined);
+    return cachedEdgeCachePromise;
+  }
+
+  function policyCacheRequest(origin: string): Request {
+    return new Request(`${origin}/__lk_policy_v1/${policyCacheKey}`, {
+      method: "GET",
+    });
+  }
+
+  async function readEdgePolicyCache(origin: string): Promise<CachedEdgePolicy | undefined> {
+    try {
+      const cache = await resolveEdgeCache();
+      if (!cache) return undefined;
+      const hit = await cache.match(policyCacheRequest(origin));
+      if (!hit || !hit.ok) return undefined;
+      const data = (await hit.json()) as CachedEdgePolicy;
+      if (!data || data.v !== 1 || typeof data.policyVersion !== "number") return undefined;
+      return data;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function writeEdgePolicyCache(
+    origin: string,
+    snapshot: CachedEdgePolicy,
+  ): Promise<void> {
+    if (
+      (!snapshot.templates || snapshot.templates.length === 0) &&
+      (!snapshot.trustedUaHashes || snapshot.trustedUaHashes.length === 0)
+    ) {
+      return;
+    }
+    try {
+      const cache = await resolveEdgeCache();
+      if (!cache) return;
+      const ttl = Math.max(1, Math.min(snapshot.ttlSec || EDGE_CACHE_QUIET_TTL_SEC, 600));
+      const res = new Response(JSON.stringify(snapshot), {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": `public, max-age=${ttl}`,
+        },
+      });
+      await cache.put(policyCacheRequest(origin), res);
+    } catch {
+      // Edge cache writes are best-effort and never impact customer traffic.
+    }
+  }
+
+  async function deleteEdgePolicyCache(origin: string): Promise<void> {
+    try {
+      const cache = await resolveEdgeCache();
+      if (!cache) return;
+      await cache.delete(policyCacheRequest(origin));
+    } catch {
+      // Best-effort invalidation.
+    }
+  }
+
+  function tryApplyEdgePolicy(cached: CachedEdgePolicy | undefined, now: number): boolean {
+    if (!cached) return false;
+    const ttlMs = Math.max(1, cached.ttlSec || EDGE_CACHE_QUIET_TTL_SEC) * 1_000;
+    if (now - cached.fetchedAt >= ttlMs) return false;
+    if (
+      (!cached.templates || cached.templates.length === 0) &&
+      (!cached.trustedUaHashes || cached.trustedUaHashes.length === 0)
+    ) {
+      return false;
+    }
+    hasCompletedSync = true;
+    gate.applySync(
+      cached.policyVersion,
+      cached.hotIpHashes,
+      cached.templates,
+      cached.trustedUaHashes,
+      now,
+    );
+    return true;
+  }
+
+  async function hydrateFromEdgeCache(origin: string, now: number): Promise<boolean> {
+    if (!getEdgeCacheStorage()) return false;
+    if (edgeHydratePromise) return edgeHydratePromise;
+    if (now - lastEdgeHydrateAt < BOOTSTRAP_RETRY_MS) return false;
+    lastEdgeHydrateAt = now;
+    const task = (async () => {
+      const cached = await readEdgePolicyCache(origin);
+      const curNow = Date.now();
+      if (!tryApplyEdgePolicy(cached, curNow)) return false;
+      lastSyncAt = curNow;
+      return true;
+    })()
+      .catch(() => false)
+      .finally(() => {
+        edgeHydratePromise = undefined;
+      });
+    edgeHydratePromise = task;
+    return task;
+  }
+
+  function scheduleTask(
+    task: Promise<unknown>,
+    waitUntil?: (promise: Promise<unknown>) => void,
+  ): void {
+    if (waitUntil) {
+      waitUntil(task);
+    } else {
+      void task;
+    }
+  }
 
   function isEnabled(): boolean {
     if (typeof config.enabled === "function") return config.enabled();
@@ -473,10 +654,16 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     now: number,
     waitUntil?: (promise: Promise<unknown>) => void,
     forceBootstrap = false,
+    requestOrigin?: string,
   ): void {
+    if (requestOrigin) lastOrigin = requestOrigin;
+    const effectiveOrigin = requestOrigin ?? lastOrigin;
+    const useEdgeCache = Boolean(effectiveOrigin && getEdgeCacheStorage());
     const intervalMs =
       hasCompletedSync && gate.hasTemplates()
-        ? SYNC_INTERVAL_MS + syncJitterMs
+        ? useEdgeCache
+          ? EDGE_CACHE_READ_MS + edgeReadJitterMs
+          : (gate.hasSyncedHotIps() ? HOT_SYNC_INTERVAL_MS : SYNC_INTERVAL_MS) + syncJitterMs
         : BOOTSTRAP_RETRY_MS;
     if (
       !localCacheEnabled ||
@@ -487,13 +674,20 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     ) {
       return;
     }
-    const batchAllows = pendingLocalAllows;
-    pendingLocalAllows = 0;
     lastSyncAt = now;
     syncInFlight = true;
 
     const syncTask = (async () => {
       try {
+        if (useEdgeCache && effectiveOrigin && (!forceBootstrap || hasCompletedSync)) {
+          const cached = await readEdgePolicyCache(effectiveOrigin);
+          if (tryApplyEdgePolicy(cached, Date.now())) {
+            return;
+          }
+        }
+
+        const batchAllows = pendingLocalAllows;
+        pendingLocalAllows = 0;
         const reqBody: SyncWireRequest = {
           v: 1,
           localAllows: batchAllows,
@@ -517,14 +711,31 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         } else if (res.ok) {
           const data = (await res.json()) as SyncWireResponse;
           if (data && data.v === 1 && typeof data.policyVersion === "number") {
+            const appliedAt = Date.now();
             hasCompletedSync = true;
             gate.applySync(
               data.policyVersion,
               data.hotIpHashes,
               data.templates,
               data.trustedUaHashes,
-              Date.now(),
+              appliedAt,
             );
+            if (useEdgeCache && effectiveOrigin) {
+              const hotHashes = data.hotIpHashes ?? [];
+              const ttlSec =
+                hotHashes.length > 0 ? EDGE_CACHE_HOT_TTL_SEC : EDGE_CACHE_QUIET_TTL_SEC;
+              const templates = data.templates ?? gate.exportTemplates(appliedAt);
+              const trustedUas = data.trustedUaHashes ?? gate.exportTrustedUaHashes();
+              await writeEdgePolicyCache(effectiveOrigin, {
+                v: 1,
+                fetchedAt: appliedAt,
+                ttlSec,
+                policyVersion: data.policyVersion,
+                hotIpHashes: hotHashes,
+                templates,
+                trustedUaHashes: trustedUas,
+              });
+            }
           }
         }
       } catch {
@@ -534,11 +745,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       }
     })();
 
-    if (waitUntil) {
-      waitUntil(syncTask);
-    } else {
-      void syncTask;
-    }
+    scheduleTask(syncTask, waitUntil);
   }
 
   async function evaluate(
@@ -556,9 +763,20 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     }
 
     const now = Date.now();
+    const requestOrigin = originFromUrl(request.url);
+    if (requestOrigin) lastOrigin = requestOrigin;
     const method = request.method.toUpperCase();
     const isReadMethod = method === "GET" || method === "HEAD";
     const peerIp = meta.peerIp?.trim() || undefined;
+    if (
+      localCacheEnabled &&
+      edgeCacheEnabled &&
+      !hasCompletedSync &&
+      !gate.hasTemplates() &&
+      requestOrigin
+    ) {
+      await hydrateFromEdgeCache(requestOrigin, now);
+    }
     const peerHot = isPeerHot(peerIp, now);
     const disqualifyingHeaders = hasLeaseDisqualifyingHeaders(request.headers);
     const leaseEligible = localCacheEnabled && isReadMethod && !disqualifyingHeaders && !peerHot;
@@ -684,14 +902,23 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         matchedPolicy !== undefined &&
         authTransportClean &&
         gate.isTrustedUa(request.headers.get("user-agent")) &&
-        ((matchedPolicy.scope === "auth" && authKey !== "anon") ||
+        ((matchedPolicy.scope === "auth" && (authKey !== "anon" || !matchedPolicy.requireAuth)) ||
           ((matchedPolicy.scope === "public" || !matchedPolicy.requireAuth) &&
             (isReadMethod || matchedPolicy.inspectBody === "none")));
+
+      const verifiedBotEligible =
+        matchedPolicy !== undefined &&
+        matchedPolicy.scope === "public" &&
+        !matchedPolicy.requireAuth &&
+        isReadMethod &&
+        protocolClean &&
+        Boolean(meta.transport?.verifiedBot);
 
       const hasClientLease =
         matchedPolicy !== undefined &&
         (browserDirectEligible ||
           trustedNativeEligible ||
+          verifiedBotEligible ||
           (authTransportClean &&
             peerIp !== undefined &&
             gate.peekClientLease(peerIp, authKey, uaHash, now) !== undefined));
@@ -742,7 +969,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         bodyClean &&
         idEval.allowLocal &&
         screenHeadersAndQuery(request, request.url) &&
-        (!peerIp || gate.checkIpRate(peerIp, matchedPolicy.maxRpmPerIp, now, authKey)) &&
+        (!peerIp || gate.checkIpRate(peerIp, matchedPolicy.maxRpmPerIp, now, authKey, uaHash)) &&
         (isReadMethod ||
           !peerIp ||
           matchedPolicy.inspectBody === "none" ||
@@ -751,6 +978,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         if (
           browserDirectEligible ||
           trustedNativeEligible ||
+          verifiedBotEligible ||
           (peerIp !== undefined && gate.consumeClientLease(peerIp, authKey, uaHash, now))
         ) {
           if (allIds.length > 0 && authKey !== "anon") {
@@ -763,6 +991,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
             observe: { report: false, stripHeaders: DEFAULT_STRIP_HEADERS },
             leased: true,
             extractLocalIds: matchedPolicy.extractIds,
+            reportOn4xx: matchedPolicy.reportOn4xx,
             localAuthKey: authKey,
           };
         }
@@ -830,7 +1059,12 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     }
 
     if (wire.action === "respond") {
-      markPeerHot(peerIp, Date.now());
+      const respNow = Date.now();
+      const wasHot = isPeerHot(peerIp, respNow);
+      markPeerHot(peerIp, respNow);
+      if (!wasHot && requestOrigin && getEdgeCacheStorage()) {
+        scheduleTask(deleteEdgePolicyCache(requestOrigin), meta.waitUntil);
+      }
       const delayMs = Math.max(0, Math.min(wire.delayMs || 0, MAX_LOCAL_DELAY_MS));
       if (delayMs > 0) {
         await sleep(delayMs, request.signal);
@@ -869,7 +1103,11 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
     const postNow = Date.now();
     if (wire.invalidatePeerIp) {
+      const wasHot = isPeerHot(peerIp, postNow);
       markPeerHot(peerIp, postNow);
+      if (!wasHot && requestOrigin && getEdgeCacheStorage()) {
+        scheduleTask(deleteEdgePolicyCache(requestOrigin), meta.waitUntil);
+      }
     } else if (localCacheEnabled) {
       if (wire.lease && leaseEligible) {
         if (wire.lease.scope === "ip_route" && ipLeaseKey) {
@@ -893,11 +1131,16 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       if (wire.clientLease && peerIp && !disqualifyingHeaders) {
         gate.storeClientLease(peerIp, authKey, uaHash, wire.clientLease, postNow);
       }
+      let catalogGrew = false;
       if (wire.templatePolicy) {
-        gate.storeTemplatePolicy(wire.templatePolicy, postNow);
+        if (gate.storeTemplatePolicy(wire.templatePolicy, postNow)) {
+          catalogGrew = true;
+        }
       }
       if (wire.trustedUaHash) {
-        gate.storeTrustedUaHash(wire.trustedUaHash);
+        if (gate.storeTrustedUaHash(wire.trustedUaHash)) {
+          catalogGrew = true;
+        }
       }
       if (requestIdsForRecord.length > 0 && authKey !== "anon") {
         gate.recordAccessedIds(peerIp, authKey, requestIdsForRecord, postNow);
@@ -906,7 +1149,28 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         lastSyncAt === 0 ||
         ((!hasCompletedSync || !gate.hasTemplates()) && postNow - lastSyncAt >= BOOTSTRAP_RETRY_MS)
       ) {
-        maybeScheduleSync(postNow, meta.waitUntil, true);
+        maybeScheduleSync(postNow, meta.waitUntil, true, requestOrigin);
+      } else if (
+        catalogGrew &&
+        hasCompletedSync &&
+        requestOrigin &&
+        getEdgeCacheStorage() &&
+        postNow - lastEdgeWriteAt >= EDGE_CACHE_WRITE_THROTTLE_MS
+      ) {
+        lastEdgeWriteAt = postNow;
+        const hotHashes = gate.exportSyncedHotIpHashes();
+        scheduleTask(
+          writeEdgePolicyCache(requestOrigin, {
+            v: 1,
+            fetchedAt: postNow,
+            ttlSec: hotHashes.length > 0 ? EDGE_CACHE_HOT_TTL_SEC : EDGE_CACHE_QUIET_TTL_SEC,
+            policyVersion: gate.knownPolicyVersion() || 1,
+            hotIpHashes: hotHashes,
+            templates: gate.exportTemplates(postNow),
+            trustedUaHashes: gate.exportTrustedUaHashes(),
+          }),
+          meta.waitUntil,
+        );
       }
     }
 
@@ -931,9 +1195,64 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
     if (evaluation.leased) {
       const now = Date.now();
+      const reqOrigin = originFromUrl(_request.url);
       if (response.status >= 400) {
-        if (evaluation.leaseKey) deleteLease(evaluation.leaseKey);
-        markPeerHot(evaluation.peerIp, now, ERROR_LEASE_COOLDOWN_MS);
+        const reqMethod = _request.method.toUpperCase();
+        const isRead = reqMethod === "GET" || reqMethod === "HEAD";
+        if (evaluation.leaseKey && !(isRead && response.status === 401)) {
+          deleteLease(evaluation.leaseKey);
+        }
+        const errDecision = gate.recordLocalError(
+          evaluation.peerIp,
+          reqMethod,
+          pathnameFromUrl(_request.url),
+          response.status,
+          Boolean(evaluation.reportOn4xx),
+          now,
+        );
+        if (errDecision.markHot) {
+          const wasHot = isPeerHot(evaluation.peerIp, now);
+          markPeerHot(
+            evaluation.peerIp,
+            now,
+            evaluation.reportOn4xx ? AUTH_ERROR_LEASE_COOLDOWN_MS : ERROR_LEASE_COOLDOWN_MS,
+          );
+          if (!wasHot && reqOrigin && getEdgeCacheStorage()) {
+            scheduleTask(deleteEdgePolicyCache(reqOrigin), waitUntil);
+          }
+        }
+        if (
+          errDecision.reportToEdge &&
+          evaluation.peerIp &&
+          circuitOpenUntil <= now
+        ) {
+          const payload: ObserveWireRequest = {
+            v: 1,
+            decisionId: "leased_error",
+            peerIp: evaluation.peerIp,
+            status: response.status,
+            ...(contentType ? { contentType } : {}),
+            leasedError: {
+              method: reqMethod,
+              url: sanitizeUrlForWire(_request.url),
+              headers: buildSanitizedHeaders(_request.headers, trustProxy),
+            },
+          };
+          const errTask = fetchWithTimeout(
+            fetchImpl,
+            observeUrl,
+            {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                authorization: authHeader,
+              },
+              body: JSON.stringify(payload),
+            },
+            observeTimeoutMs,
+          ).catch(() => {});
+          scheduleTask(errTask, waitUntil);
+        }
         return response;
       }
 
@@ -972,8 +1291,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
                   }
                 }
               })().catch(() => {});
-              if (waitUntil) waitUntil(localTask);
-              else void localTask;
+              scheduleTask(localTask, waitUntil);
             }
           } catch {
             // Never affect customer traffic.
@@ -981,7 +1299,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         }
       }
 
-      maybeScheduleSync(now, waitUntil);
+      maybeScheduleSync(now, waitUntil, false, reqOrigin);
       return response;
     }
 
@@ -993,8 +1311,23 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     const directive = evaluation.observe;
 
     const alwaysReport = directive?.report !== false;
-    const reportBecauseError =
-      !alwaysReport && Boolean(directive?.reportOnError) && response.status >= 400;
+    const isClient4xx = response.status >= 400 && response.status < 500;
+    const reqMethod = _request.method.toUpperCase();
+    const isReadReq = reqMethod === "GET" || reqMethod === "HEAD";
+    let reportBecauseError = !alwaysReport && Boolean(directive?.reportOnError) && isClient4xx;
+    if (reportBecauseError && isReadReq && response.status === 401 && evaluation.peerIp) {
+      const errDec = gate.recordLocalError(
+        evaluation.peerIp,
+        reqMethod,
+        pathnameFromUrl(_request.url),
+        401,
+        false,
+        Date.now(),
+      );
+      if (errDec.read401Count < 4) {
+        reportBecauseError = false;
+      }
+    }
     const canExtractIds =
       !isWebSocketUpgrade &&
       Boolean(directive?.extractIds) &&
