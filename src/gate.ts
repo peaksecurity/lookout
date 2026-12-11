@@ -463,6 +463,27 @@ export function isCleanPublicBrowserHeaders(headers: Headers): boolean {
   return true;
 }
 
+const nonMediaAutomationUaRe =
+  /(?:headless|playwright|puppeteer|selenium|webdriver|phantomjs|^curl\/|^wget\/|python-|urllib|aiohttp|go-http-client|libcurl|libwww-perl|^java\/|axios\/|undici|node-fetch|\bgot\/|^bun\/|^deno\/|http\.rb|faraday|restsharp|scrapy|httpx)/i;
+
+export function isCleanPublicMediaHeaders(headers: Headers): boolean {
+  const ua = (headers.get("user-agent") ?? "").trim();
+  if (!ua || nonMediaAutomationUaRe.test(ua)) return false;
+  if (/^mozilla\/5\.0/i.test(ua)) {
+    const sfd = (headers.get("sec-fetch-dest") ?? "").toLowerCase();
+    if (
+      !headers.get("accept-language") &&
+      !headers.get("range") &&
+      sfd !== "audio" &&
+      sfd !== "video" &&
+      sfd !== "image"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function screenHeadersAndQuery(request: Request, rawUrl: string): boolean {
   if (hasLeaseDisqualifyingHeaders(request.headers)) return false;
   if ((request.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
@@ -893,17 +914,17 @@ export interface LocalGateState {
   ): boolean;
 }
 
-const MAX_CLIENT_LEASES = 4_096;
+const MAX_CLIENT_LEASES = 2_048;
 const MAX_TEMPLATES = 1_024;
-const MAX_SESSIONS = 2_048;
-const MAX_SESSION_IDS = 256;
-const MAX_IP_ID_OWNERS = 4_096;
+const MAX_SESSIONS = 1_024;
+const MAX_SESSION_IDS = 128;
+const MAX_IP_ID_OWNERS = 2_048;
 const IP_ID_TTL_MS = 120_000;
-const MAX_RATE_IPS = 4_096;
-const MAX_RATE_SESSIONS = 8_192;
-const MAX_LOCAL_ERRORS = 4_096;
-const MAX_MUTATION_KEYS = 1_024;
-const MAX_PROSE_BURST_KEYS = 2_048;
+const MAX_RATE_IPS = 2_048;
+const MAX_RATE_SESSIONS = 4_096;
+const MAX_LOCAL_ERRORS = 2_048;
+const MAX_MUTATION_KEYS = 512;
+const MAX_PROSE_BURST_KEYS = 1_024;
 const MAX_CLIENT_LEASE_TTL_SEC = 1_800;
 const MAX_CLIENT_LEASE_HITS = 2_000;
 const MAX_TEMPLATE_TTL_SEC = 1_800;

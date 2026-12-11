@@ -3,6 +3,7 @@ import {
   createLocalGateState,
   isCleanBrowserWithFetchMeta,
   isCleanPublicBrowserHeaders,
+  isCleanPublicMediaHeaders,
   normalizeLocalPath,
   screenAndExtractBody,
   screenHeadersAndQuery,
@@ -125,7 +126,8 @@ interface EdgeCacheLike {
 }
 
 interface EdgeCacheStorageLike {
-  open(cacheName: string): Promise<EdgeCacheLike>;
+  readonly default?: EdgeCacheLike | undefined;
+  open?(cacheName: string): Promise<EdgeCacheLike>;
 }
 
 interface CachedEdgePolicy {
@@ -333,6 +335,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   // high-RPS Worker never stampedes a recovering backend.
   let consecutiveFailures = 0;
   let circuitOpenUntil = 0;
+  let authCircuitOpenUntil = 0;
   let halfOpenInFlight = false;
   let lastOutcomeAt = 0;
   const recentOutcomes: boolean[] = [];
@@ -348,30 +351,32 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   let syncInFlight = false;
   let hasCompletedSync = false;
   let lastOrigin: string | undefined;
-  let lastEdgeHydrateAt = 0;
-  let edgeHydratePromise: Promise<boolean> | undefined;
+  let lastEdgeHydrateMissAt = 0;
   let lastEdgeWriteAt = 0;
-  let cachedEdgeStorage: EdgeCacheStorageLike | undefined;
-  let cachedEdgeCachePromise: Promise<EdgeCacheLike | undefined> | undefined;
   const syncJitterMs = Math.floor(Math.random() * SYNC_JITTER_MS);
   const edgeReadJitterMs = Math.floor(Math.random() * EDGE_CACHE_JITTER_MS);
 
   function getEdgeCacheStorage(): EdgeCacheStorageLike | undefined {
     if (!edgeCacheEnabled || !localCacheEnabled) return undefined;
     const maybe = (globalThis as { caches?: EdgeCacheStorageLike }).caches;
-    if (!maybe || typeof maybe.open !== "function") return undefined;
+    if (!maybe || (!maybe.default && typeof maybe.open !== "function")) return undefined;
     return maybe;
   }
 
-  function resolveEdgeCache(): Promise<EdgeCacheLike | undefined> {
+  /**
+   * Resolves the edge Cache handle strictly inside the calling request's async
+   * context. Never caches a `Promise` or `Cache` handle across requests so
+   * edge runtimes with strict per-request I/O isolation (e.g. Cloudflare
+   * Workers `workerd`) never encounter cross-request promise resolution errors.
+   */
+  async function resolveEdgeCache(): Promise<EdgeCacheLike | undefined> {
     const storage = getEdgeCacheStorage();
-    if (!storage) return Promise.resolve(undefined);
-    if (cachedEdgeStorage === storage && cachedEdgeCachePromise) {
-      return cachedEdgeCachePromise;
+    if (!storage) return undefined;
+    if (storage.default) return storage.default;
+    if (typeof storage.open === "function") {
+      return storage.open(EDGE_CACHE_NAME).catch(() => undefined);
     }
-    cachedEdgeStorage = storage;
-    cachedEdgeCachePromise = storage.open(EDGE_CACHE_NAME).catch(() => undefined);
-    return cachedEdgeCachePromise;
+    return undefined;
   }
 
   function policyCacheRequest(origin: string): Request {
@@ -416,6 +421,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         },
       });
       await cache.put(policyCacheRequest(origin), res);
+      lastEdgeHydrateMissAt = 0;
     } catch {
       // Edge cache writes are best-effort and never impact customer traffic.
     }
@@ -495,22 +501,21 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
   async function hydrateFromEdgeCache(origin: string, now: number): Promise<boolean> {
     if (!getEdgeCacheStorage()) return false;
-    if (edgeHydratePromise) return edgeHydratePromise;
-    if (now - lastEdgeHydrateAt < BOOTSTRAP_RETRY_MS) return false;
-    lastEdgeHydrateAt = now;
-    const task = (async () => {
+    if (hasCompletedSync || gate.hasTemplates()) return true;
+    if (now - lastEdgeHydrateMissAt < BOOTSTRAP_RETRY_MS) return false;
+    try {
       const cached = await readEdgePolicyCache(origin);
       const curNow = Date.now();
-      if (!tryApplyEdgePolicy(cached, curNow)) return false;
+      if (!tryApplyEdgePolicy(cached, curNow)) {
+        lastEdgeHydrateMissAt = curNow;
+        return false;
+      }
       lastSyncAt = curNow;
       return true;
-    })()
-      .catch(() => false)
-      .finally(() => {
-        edgeHydratePromise = undefined;
-      });
-    edgeHydratePromise = task;
-    return task;
+    } catch {
+      lastEdgeHydrateMissAt = Date.now();
+      return false;
+    }
   }
 
   function scheduleTask(
@@ -565,7 +570,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   }
 
   function recordAuthFailure(error: unknown): void {
-    openCircuit(Date.now(), Math.max(cbCooldownMs, AUTH_ERROR_COOLDOWN_MS));
+    const now = Date.now();
+    const cooldownMs = Math.max(cbCooldownMs, AUTH_ERROR_COOLDOWN_MS);
+    authCircuitOpenUntil = now + cooldownMs;
+    openCircuit(now, cooldownMs);
     config.onError?.(error);
   }
 
@@ -587,6 +595,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   function recordSuccess(isHalfOpenProbe: boolean): void {
     const now = Date.now();
     consecutiveFailures = 0;
+    authCircuitOpenUntil = 0;
     if (isHalfOpenProbe) {
       circuitOpenUntil = 0;
       halfOpenInFlight = false;
@@ -795,6 +804,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     bodyText?: string,
   ): Promise<LookoutEvaluation> {
     if (!isEnabled()) return { action: "allow" };
+    const now = Date.now();
+    if (authCircuitOpenUntil > 0 && now < authCircuitOpenUntil) {
+      return { action: "allow" };
+    }
     if (
       isCorsPreflightRequest(request) ||
       isStaticMediaRequest(request) ||
@@ -803,7 +816,6 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       return { action: "allow" };
     }
 
-    const now = Date.now();
     const requestOrigin = originFromUrl(request.url);
     if (requestOrigin) lastOrigin = requestOrigin;
     const method = request.method.toUpperCase();
@@ -934,18 +946,32 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
       const browserDirectEligible =
         matchedPolicy !== undefined &&
-        browserTransportClean &&
+        (authKey !== "anon" ? authTransportClean : browserTransportClean) &&
         ((matchedPolicy.scope === "public" && isCleanPublicBrowserHeaders(request.headers)) ||
           ((matchedPolicy.scope === "browser" || matchedPolicy.scope === "auth") &&
             isCleanBrowserWithFetchMeta(request.headers)));
 
+      const rawUa = request.headers.get("user-agent") ?? "";
+      const isMozillaUa = /^mozilla\/5\.0/i.test(rawUa.trim());
       const trustedNativeEligible =
         matchedPolicy !== undefined &&
         authTransportClean &&
-        gate.isTrustedUa(request.headers.get("user-agent")) &&
+        gate.isTrustedUa(rawUa) &&
+        (!isMozillaUa ||
+          (Boolean(request.headers.get("accept-language")) &&
+            (authKey !== "anon" || matchedPolicy.scope === "public"))) &&
         ((matchedPolicy.scope === "auth" && (authKey !== "anon" || !matchedPolicy.requireAuth)) ||
           ((matchedPolicy.scope === "public" || !matchedPolicy.requireAuth) &&
             (isReadMethod || matchedPolicy.inspectBody === "none")));
+
+      const mediaReadEligible =
+        matchedPolicy !== undefined &&
+        matchedPolicy.scope === "public" &&
+        !matchedPolicy.requireAuth &&
+        matchedPolicy.checkIds === "media" &&
+        isReadMethod &&
+        authTransportClean &&
+        isCleanPublicMediaHeaders(request.headers);
 
       const verifiedBotEligible =
         matchedPolicy !== undefined &&
@@ -959,6 +985,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         matchedPolicy !== undefined &&
         (browserDirectEligible ||
           trustedNativeEligible ||
+          mediaReadEligible ||
           verifiedBotEligible ||
           (authTransportClean &&
             peerIp !== undefined &&
@@ -1022,6 +1049,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         if (
           browserDirectEligible ||
           trustedNativeEligible ||
+          mediaReadEligible ||
           verifiedBotEligible ||
           (peerIp !== undefined && gate.consumeClientLease(peerIp, authKey, uaHash, now))
         ) {
