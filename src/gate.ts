@@ -19,6 +19,7 @@ export interface BodyScreenResult {
   readonly clean: boolean;
   readonly bodyIds: readonly string[];
   readonly hasBoundaryId: boolean;
+  readonly hadProseMatch?: boolean | undefined;
 }
 
 export interface StoredClientLease {
@@ -118,13 +119,23 @@ const injectionScreenRe =
   /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|focus|click)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|oast\.(?:pro|live|site|online|fun|me)|oastify\.com|interact\.sh|interactsh\.com|burpcollaborator\.net|canarytokens\.com|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/)+(?:all(?:\s|\/\*[^*]{0,32}\*\/)+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
 
 const hardNonProseRe =
-  /(?:169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|oast\.(?:pro|live|site|online|fun|me)|oastify\.com|interact\.sh|interactsh\.com|burpcollaborator|canarytokens|<!entity\b|<!doctype\b[^>]*\[|__proto__|rO0AB[A-Za-z0-9+/=_-]{8,}|phar:\/\/|gopher:\/\/|file:\/\/|dict:\/\/|php:\/\/|expect:\/\/)/i;
+  /(?:169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|oast\.(?:pro|live|site|online|fun|me)|oastify\.com|interact\.sh|interactsh\.com|burpcollaborator|canarytokens|<!entity\b|<!doctype\b[^>]*\[|__proto__|rO0AB[A-Za-z0-9+/=_-]{8,}|phar:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|expect:\/\/)/i;
 
 const truncatedBodyTamperRe =
   /"(?:__proto__|prototype|\$(?:ne|gt|gte|lt|lte|regex|where|in|nin))"\s*:|"(?:isAdmin|is_admin|isSuperuser|is_superuser|isStaff|is_staff)"\s*:\s*true\b/i;
 
 const proseFieldKeyRe =
-  /^(?:content|prompts?|messages?|text|body|markdown|md|comment|description|notes?|code|snippet|document|article|post|reply|summary|bio|instructions|system_prompt|systemprompt|user_prompt|userprompt|input_text|inputtext|answer|question|transcript|utterance|excerpt|caption|feedback|conversation|turn|context|assistant|human|input|output|responses?|title|subject)$/i;
+  /^(?:content|prompts?|messages?|text|body|markdown|md|comment|description|notes?|code|snippet|document|article|post|reply|summary|bio|instructions|system_prompt|systemprompt|user_prompt|userprompt|input_text|inputtext|answer|question|transcript|utterance|excerpt|caption|feedback|conversation|turn|context|assistant|human|input|output|requests?|responses?|html|markup|rich_?text|richtext|title|subject)$/i;
+
+const structuralSnakeKeyRe =
+  /(?:^|_)(?:id|url|uri|href|src|path|file|filename|host|hostname|domain|callback|redirect|endpoint|target|cmd|command|exec|shell|query|sql|filter|sort|order|table|column|model|email|username|slug|token|key|secret)(?:$|_)/i;
+
+const structuralCamelSuffixRe =
+  /(?:Id|Url|Uri|Href|Src|Path|File|Filename|Host|Hostname|Domain|Callback|Redirect|Endpoint|Target|Cmd|Command|Exec|Shell|Query|Sql|Token|Key|Secret)$/;
+
+function isStructuralFieldKey(key: string): boolean {
+  return structuralSnakeKeyRe.test(key) || structuralCamelSuffixRe.test(key);
+}
 
 function isNaturalLanguageProse(value: string): boolean {
   if (value.length < 40) return false;
@@ -609,7 +620,13 @@ export function screenAndExtractBody(
       return { clean: false, bodyIds: [], hasBoundaryId: false };
     }
     let clean = true;
-    const walk = (node: unknown, depth: number, inProseField: boolean): void => {
+    let hadProseMatch = false;
+    const walk = (
+      node: unknown,
+      depth: number,
+      inProseField: boolean,
+      allowFreeText: boolean,
+    ): void => {
       if (!clean || depth > 6 || node === null || node === undefined) return;
       if (typeof node === "string") {
         if (node.length <= 8_192) {
@@ -617,8 +634,10 @@ export function screenAndExtractBody(
             clean = false;
             return;
           }
-          if (!(allowProse && inProseField && isNaturalLanguageProse(node))) {
-            if (matchesInjectionScreen(node)) {
+          if (matchesInjectionScreen(node)) {
+            if (allowProse && (inProseField || (allowFreeText && isNaturalLanguageProse(node)))) {
+              hadProseMatch = true;
+            } else {
               clean = false;
             }
           }
@@ -633,7 +652,7 @@ export function screenAndExtractBody(
         }
         const limit = Math.min(node.length, 64);
         for (let i = 0; i < limit; i += 1) {
-          walk(node[i], depth + 1, inProseField);
+          walk(node[i], depth + 1, inProseField, allowFreeText);
           if (!clean) return;
         }
         return;
@@ -674,7 +693,8 @@ export function screenAndExtractBody(
           clean = false;
           return;
         }
-        const childProse = inProseField || proseFieldKeyRe.test(k);
+        const isStructural = isStructuralFieldKey(k);
+        const childProse = isStructural ? false : inProseField || proseFieldKeyRe.test(k);
         if (bodyIdKeyRe.test(k)) {
           if (typeof v === "string") {
             const val = v.trim();
@@ -699,16 +719,16 @@ export function screenAndExtractBody(
               hasBoundaryId = true;
             }
           } else if (v && typeof v === "object") {
-            walk(v, depth + 1, false);
+            walk(v, depth + 1, false, false);
           }
         } else {
-          walk(v, depth + 1, childProse);
+          walk(v, depth + 1, childProse, !isStructural);
         }
         if (!clean) return;
       }
     };
-    walk(parsed, 0, false);
-    return { clean, bodyIds, hasBoundaryId };
+    walk(parsed, 0, false, true);
+    return { clean, bodyIds, hasBoundaryId, ...(hadProseMatch ? { hadProseMatch: true } : {}) };
   }
 
   if (ct.includes("x-www-form-urlencoded")) {
@@ -780,6 +800,7 @@ export interface LocalErrorDecision {
 
 export interface LocalGateState {
   isSyncedHotIp(peerIp: string | undefined): boolean;
+  addSyncedHotIp(peerIp: string | undefined): string | undefined;
   hasSyncedHotIps(): boolean;
   isTrustedUa(ua: string | null | undefined): boolean;
   storeTrustedUaHash(hash: string): boolean;
@@ -865,6 +886,11 @@ export interface LocalGateState {
     bodyText: string | undefined,
     now: number,
   ): boolean;
+  checkProseBurst(
+    peerIp: string | undefined,
+    authKey: string,
+    now: number,
+  ): boolean;
 }
 
 const MAX_CLIENT_LEASES = 4_096;
@@ -877,8 +903,9 @@ const MAX_RATE_IPS = 4_096;
 const MAX_RATE_SESSIONS = 8_192;
 const MAX_LOCAL_ERRORS = 4_096;
 const MAX_MUTATION_KEYS = 1_024;
-const MAX_CLIENT_LEASE_TTL_SEC = 900;
-const MAX_CLIENT_LEASE_HITS = 1_000;
+const MAX_PROSE_BURST_KEYS = 2_048;
+const MAX_CLIENT_LEASE_TTL_SEC = 1_800;
+const MAX_CLIENT_LEASE_HITS = 2_000;
 const MAX_TEMPLATE_TTL_SEC = 1_800;
 const MAX_TRUSTED_UA_HASHES = 256;
 
@@ -907,6 +934,7 @@ export function createLocalGateState(): LocalGateState {
   const sessionRates = new Map<string, { windowStart: number; count: number }>();
   const localErrors = new Map<string, LocalErrorBucket>();
   const mutationBursts = new Map<string, number[]>();
+  const proseBursts = new Map<string, number[]>();
 
   function deleteClientLeaseKey(key: string): void {
     const rec = clientLeases.get(key);
@@ -963,6 +991,17 @@ export function createLocalGateState(): LocalGateState {
     isSyncedHotIp(peerIp: string | undefined): boolean {
       if (!peerIp || syncedHotIpHashes.size === 0) return false;
       return syncedHotIpHashes.has(sha256Hex(peerIp, 16));
+    },
+
+    addSyncedHotIp(peerIp: string | undefined): string | undefined {
+      if (!peerIp) return undefined;
+      const h = sha256Hex(peerIp, 16);
+      if (!syncedHotIpHashes.has(h) && syncedHotIpHashes.size >= 512) {
+        const oldest = syncedHotIpHashes.values().next().value;
+        if (oldest !== undefined) syncedHotIpHashes.delete(oldest);
+      }
+      syncedHotIpHashes.add(h);
+      return h;
     },
 
     hasSyncedHotIps(): boolean {
@@ -1147,7 +1186,8 @@ export function createLocalGateState(): LocalGateState {
       now: number,
     ): TemplatePolicyDirective | undefined {
       const m = method.toUpperCase();
-      const hostKey = templateKey(m, host.toLowerCase(), template);
+      const lowerHost = host.toLowerCase();
+      const hostKey = templateKey(m, lowerHost, template);
       const genericKey = templateKey(m, "", template);
       for (const key of [hostKey, genericKey]) {
         const rec = templates.get(key);
@@ -1157,6 +1197,29 @@ export function createLocalGateState(): LocalGateState {
           continue;
         }
         return rec.policy;
+      }
+      if (m === "GET" || m === "HEAD") {
+        const prefixMatch = /^\/([a-z][a-z0-9-]{1,31})\/(.+)$/.exec(template);
+        if (prefixMatch?.[1] && prefixMatch[2]) {
+          const lastSeg = prefixMatch[2].slice(prefixMatch[2].lastIndexOf("/") + 1);
+          if (lastSeg && !/\.[a-z0-9]{1,8}$/i.test(lastSeg)) {
+            const prefixTpl = `/${prefixMatch[1]}/{slug}`;
+            for (const key of [
+              templateKey(m, lowerHost, prefixTpl),
+              templateKey(m, "", prefixTpl),
+            ]) {
+              const rec = templates.get(key);
+              if (!rec) continue;
+              if (now >= rec.expiresAt) {
+                templates.delete(key);
+                continue;
+              }
+              if (rec.policy.scope === "public" && !rec.policy.requireAuth) {
+                return rec.policy;
+              }
+            }
+          }
+        }
       }
       return undefined;
     },
@@ -1423,6 +1486,25 @@ export function createLocalGateState(): LocalGateState {
       }
       mutationBursts.set(key, recent);
       // 2+ identical mutations within 250ms always escalate to Lookout Edge.
+      return recent.length < 2;
+    },
+
+    checkProseBurst(
+      peerIp: string | undefined,
+      authKey: string,
+      now: number,
+    ): boolean {
+      if (!peerIp || authKey === "anon") return false;
+      const key = `${peerIp}\0${authKey}`;
+      const prev = proseBursts.get(key) ?? [];
+      const recent = prev.filter((t) => now - t <= 20_000);
+      recent.push(now);
+      if (!proseBursts.has(key) && proseBursts.size >= MAX_PROSE_BURST_KEYS) {
+        const oldest = proseBursts.keys().next().value;
+        if (oldest !== undefined) proseBursts.delete(oldest);
+      }
+      proseBursts.set(key, recent);
+      // Allow a single benign prose/code snippet locally; 2+ within 20s escalate to Lookout Edge.
       return recent.length < 2;
     },
   };

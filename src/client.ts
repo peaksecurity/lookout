@@ -153,12 +153,12 @@ const CB_ERROR_RATE_THRESHOLD = 0.4;
 const CB_WINDOW_IDLE_RESET_MS = 30_000;
 const AUTH_ERROR_COOLDOWN_MS = 300_000;
 const SYNC_INTERVAL_MS = 600_000;
-const HOT_SYNC_INTERVAL_MS = 120_000;
+const HOT_SYNC_INTERVAL_MS = 300_000;
 const SYNC_JITTER_MS = 60_000;
 const EDGE_CACHE_READ_MS = 60_000;
 const EDGE_CACHE_JITTER_MS = 15_000;
 const EDGE_CACHE_QUIET_TTL_SEC = 300;
-const EDGE_CACHE_HOT_TTL_SEC = 45;
+const EDGE_CACHE_HOT_TTL_SEC = 180;
 const EDGE_CACHE_WRITE_THROTTLE_MS = 15_000;
 const EDGE_CACHE_NAME = "lookout:policy:v1";
 const BOOTSTRAP_RETRY_MS = 30_000;
@@ -428,6 +428,47 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       await cache.delete(policyCacheRequest(origin));
     } catch {
       // Best-effort invalidation.
+    }
+  }
+
+  async function propagateHotIpToEdgeCache(
+    origin: string,
+    peerIp: string | undefined,
+    now: number,
+  ): Promise<void> {
+    const ipHash = gate.addSyncedHotIp(peerIp);
+    if (!ipHash) {
+      await deleteEdgePolicyCache(origin);
+      return;
+    }
+    try {
+      const existing = await readEdgePolicyCache(origin);
+      const templates =
+        existing?.templates && existing.templates.length > 0
+          ? existing.templates
+          : gate.exportTemplates(now);
+      const trustedUaHashes =
+        existing?.trustedUaHashes && existing.trustedUaHashes.length > 0
+          ? existing.trustedUaHashes
+          : gate.exportTrustedUaHashes();
+      if (templates.length === 0 && trustedUaHashes.length === 0) {
+        await deleteEdgePolicyCache(origin);
+        return;
+      }
+      const mergedHot = new Set<string>(existing?.hotIpHashes ?? gate.exportSyncedHotIpHashes());
+      mergedHot.add(ipHash);
+      const hotList = [...mergedHot].slice(-512);
+      await writeEdgePolicyCache(origin, {
+        v: 1,
+        fetchedAt: now,
+        ttlSec: EDGE_CACHE_HOT_TTL_SEC,
+        policyVersion: existing?.policyVersion ?? (gate.knownPolicyVersion() || 1),
+        hotIpHashes: hotList,
+        templates,
+        trustedUaHashes,
+      });
+    } catch {
+      await deleteEdgePolicyCache(origin);
     }
   }
 
@@ -926,6 +967,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       let bodyIds: readonly string[] = [];
       let bodyHasBoundary = false;
       let bodyClean = true;
+      let bodyHadProseMatch = false;
       if (!isReadMethod && (matchedPolicy !== undefined || inspectBodiesEnabled)) {
         const read = await ensureRawBody();
         const screen = screenAndExtractBody(
@@ -940,6 +982,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         bodyClean = screen.clean;
         bodyIds = screen.bodyIds;
         bodyHasBoundary = screen.hasBoundaryId;
+        bodyHadProseMatch = Boolean(screen.hadProseMatch);
       }
 
       const allIds =
@@ -973,7 +1016,8 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         (isReadMethod ||
           !peerIp ||
           matchedPolicy.inspectBody === "none" ||
-          gate.checkMutationBurst(peerIp, method, norm.path, rawBody, now))
+          gate.checkMutationBurst(peerIp, method, norm.path, rawBody, now)) &&
+        (!bodyHadProseMatch || gate.checkProseBurst(peerIp, authKey, now))
       ) {
         if (
           browserDirectEligible ||
@@ -1063,7 +1107,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       const wasHot = isPeerHot(peerIp, respNow);
       markPeerHot(peerIp, respNow);
       if (!wasHot && requestOrigin && getEdgeCacheStorage()) {
-        scheduleTask(deleteEdgePolicyCache(requestOrigin), meta.waitUntil);
+        scheduleTask(propagateHotIpToEdgeCache(requestOrigin, peerIp, respNow), meta.waitUntil);
       }
       const delayMs = Math.max(0, Math.min(wire.delayMs || 0, MAX_LOCAL_DELAY_MS));
       if (delayMs > 0) {
@@ -1106,7 +1150,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       const wasHot = isPeerHot(peerIp, postNow);
       markPeerHot(peerIp, postNow);
       if (!wasHot && requestOrigin && getEdgeCacheStorage()) {
-        scheduleTask(deleteEdgePolicyCache(requestOrigin), meta.waitUntil);
+        scheduleTask(propagateHotIpToEdgeCache(requestOrigin, peerIp, postNow), meta.waitUntil);
       }
     } else if (localCacheEnabled) {
       if (wire.lease && leaseEligible) {
@@ -1218,7 +1262,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
             evaluation.reportOn4xx ? AUTH_ERROR_LEASE_COOLDOWN_MS : ERROR_LEASE_COOLDOWN_MS,
           );
           if (!wasHot && reqOrigin && getEdgeCacheStorage()) {
-            scheduleTask(deleteEdgePolicyCache(reqOrigin), waitUntil);
+            scheduleTask(propagateHotIpToEdgeCache(reqOrigin, evaluation.peerIp, now), waitUntil);
           }
         }
         if (
