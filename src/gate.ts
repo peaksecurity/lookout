@@ -422,17 +422,21 @@ function matchesInjectionScreen(value: string): boolean {
   return false;
 }
 
-export function isCleanBrowserWithFetchMeta(headers: Headers): boolean {
+export function isCleanBrowserWithFetchMeta(
+  headers: Headers,
+  isAuthenticated = false,
+): boolean {
   const ua = headers.get("user-agent") ?? "";
   if (!ua.includes("Mozilla/5.0")) return false;
   if (!headers.get("accept-language")) return false;
   const sfs = (headers.get("sec-fetch-site") ?? "").toLowerCase();
   const hasBearerAuth = /^bearer\s+/i.test((headers.get("authorization") ?? "").trim());
+  const authed = isAuthenticated || hasBearerAuth;
   if (
     sfs !== "none" &&
     sfs !== "same-origin" &&
     sfs !== "same-site" &&
-    !(hasBearerAuth && (sfs === "cross-site" || sfs === ""))
+    !(authed && (sfs === "cross-site" || sfs === ""))
   ) {
     return false;
   }
@@ -453,7 +457,7 @@ export function isCleanPublicBrowserHeaders(headers: Headers): boolean {
     sfs !== "none" &&
     sfs !== "same-origin" &&
     sfs !== "same-site" &&
-    !(sfs === "cross-site" && sfm === "navigate")
+    !(sfs === "cross-site" && (sfm === "navigate" || sfm === "cors" || sfm === "no-cors"))
   ) {
     return false;
   }
@@ -466,22 +470,24 @@ export function isCleanPublicBrowserHeaders(headers: Headers): boolean {
 const nonMediaAutomationUaRe =
   /(?:headless|playwright|puppeteer|selenium|webdriver|phantomjs|^curl\/|^wget\/|python-|urllib|aiohttp|go-http-client|libcurl|libwww-perl|^java\/|axios\/|undici|node-fetch|\bgot\/|^bun\/|^deno\/|http\.rb|faraday|restsharp|scrapy|httpx)/i;
 
+const knownMediaPlayerUaRe =
+  /^(?:stagefright\/|applecoremedia\/|exoplayer|androidx\.media3|avfoundation|cfnetwork\/|dalvik\/|vlc\/|lavf\/)/i;
+
 export function isCleanPublicMediaHeaders(headers: Headers): boolean {
   const ua = (headers.get("user-agent") ?? "").trim();
   if (!ua || nonMediaAutomationUaRe.test(ua)) return false;
+  if (knownMediaPlayerUaRe.test(ua)) return true;
   if (/^mozilla\/5\.0/i.test(ua)) {
     const sfd = (headers.get("sec-fetch-dest") ?? "").toLowerCase();
-    if (
-      !headers.get("accept-language") &&
-      !headers.get("range") &&
-      sfd !== "audio" &&
-      sfd !== "video" &&
-      sfd !== "image"
-    ) {
-      return false;
-    }
+    return (
+      Boolean(headers.get("accept-language")) ||
+      Boolean(headers.get("range")) ||
+      sfd === "audio" ||
+      sfd === "video" ||
+      sfd === "image"
+    );
   }
-  return true;
+  return false;
 }
 
 export function screenHeadersAndQuery(request: Request, rawUrl: string): boolean {
@@ -575,6 +581,26 @@ export interface BodyScreenOptions {
   readonly truncated?: boolean | undefined;
 }
 
+function screenMultipartPrefix(prefix: string): boolean {
+  if (!prefix) return false;
+  const headerMatches = prefix.matchAll(/content-disposition\s*:[^\r\n]{1,512}/gi);
+  for (const match of headerMatches) {
+    const line = match[0];
+    if (hardNonProseRe.test(line)) return false;
+    const fnMatch = /filename\*?=(?:UTF-8''|"?)([^";\r\n]+)/i.exec(line);
+    if (fnMatch?.[1]) {
+      const candidate = fnMatch[1].trim();
+      if (
+        /(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00/i.test(candidate) ||
+        uploadExtScreenRe.test(candidate)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export function screenAndExtractBody(
   request: Request,
   rawBody: string | undefined,
@@ -585,8 +611,16 @@ export function screenAndExtractBody(
     return { clean: true, bodyIds: [], hasBoundaryId: false };
   }
   const ct = (request.headers.get("content-type") ?? "").toLowerCase();
-  if (ct.includes("xml") || ct.includes("multipart") || ct.includes("graphql")) {
+  if (ct.includes("xml") || ct.includes("graphql")) {
     return { clean: false, bodyIds: [], hasBoundaryId: false };
+  }
+  if (ct.includes("multipart")) {
+    const clean = Boolean(
+      options?.isAuthenticated &&
+        rawBody !== undefined &&
+        screenMultipartPrefix(rawBody),
+    );
+    return { clean, bodyIds: [], hasBoundaryId: false };
   }
   if (inspectBody === "none") {
     if (rawBody && (rawBody.trimStart().startsWith("<") || hardNonProseRe.test(rawBody))) {
@@ -1464,13 +1498,9 @@ export function createLocalGateState(): LocalGateState {
         bucket.authFailures += 1;
         return { markHot: true, reportToEdge: true, read401Count: bucket.read401s };
       }
-      if (status === 401) {
+      if (status === 401 || status === 403) {
         bucket.authFailures += 1;
-        return { markHot: true, reportToEdge: true, read401Count: bucket.read401s };
-      }
-      if (status === 403) {
-        bucket.authFailures += 1;
-        const escalate = !isRead || bucket.authFailures >= 2;
+        const escalate = bucket.authFailures >= 2;
         return { markHot: escalate, reportToEdge: escalate, read401Count: bucket.read401s };
       }
       if (status === 404) {

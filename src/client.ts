@@ -142,6 +142,7 @@ interface CachedEdgePolicy {
 
 const MAX_LOCAL_DELAY_MS = 5_000;
 const MAX_EXTRACT_BODY_BYTES = 131_072;
+const MAX_MULTIPART_PREFIX_BYTES = 4_096;
 const MAX_LOCAL_LEASES = 2_048;
 const MAX_LEASE_TTL_SEC = 60;
 const MAX_LEASE_HITS = 32;
@@ -157,10 +158,10 @@ const AUTH_ERROR_COOLDOWN_MS = 300_000;
 const SYNC_INTERVAL_MS = 600_000;
 const HOT_SYNC_INTERVAL_MS = 300_000;
 const SYNC_JITTER_MS = 60_000;
-const EDGE_CACHE_READ_MS = 60_000;
+const EDGE_CACHE_READ_MS = 120_000;
 const EDGE_CACHE_JITTER_MS = 15_000;
-const EDGE_CACHE_QUIET_TTL_SEC = 300;
-const EDGE_CACHE_HOT_TTL_SEC = 180;
+const EDGE_CACHE_QUIET_TTL_SEC = 600;
+const EDGE_CACHE_HOT_TTL_SEC = 300;
 const EDGE_CACHE_WRITE_THROTTLE_MS = 15_000;
 const EDGE_CACHE_NAME = "lookout:policy:v1";
 const BOOTSTRAP_RETRY_MS = 30_000;
@@ -501,7 +502,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
   async function hydrateFromEdgeCache(origin: string, now: number): Promise<boolean> {
     if (!getEdgeCacheStorage()) return false;
-    if (hasCompletedSync || gate.hasTemplates()) return true;
+    if (hasCompletedSync) return true;
     if (now - lastEdgeHydrateMissAt < BOOTSTRAP_RETRY_MS) return false;
     try {
       const cached = await readEdgePolicyCache(origin);
@@ -825,7 +826,6 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       localCacheEnabled &&
       edgeCacheEnabled &&
       !hasCompletedSync &&
-      !gate.hasTemplates() &&
       requestOrigin
     ) {
       await hydrateFromEdgeCache(requestOrigin, now);
@@ -949,7 +949,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         (authKey !== "anon" ? authTransportClean : browserTransportClean) &&
         ((matchedPolicy.scope === "public" && isCleanPublicBrowserHeaders(request.headers)) ||
           ((matchedPolicy.scope === "browser" || matchedPolicy.scope === "auth") &&
-            isCleanBrowserWithFetchMeta(request.headers)));
+            isCleanBrowserWithFetchMeta(request.headers, authKey !== "anon")));
 
       const rawUa = request.headers.get("user-agent") ?? "";
       const isMozillaUa = /^mozilla\/5\.0/i.test(rawUa.trim());
@@ -963,6 +963,15 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         ((matchedPolicy.scope === "auth" && (authKey !== "anon" || !matchedPolicy.requireAuth)) ||
           ((matchedPolicy.scope === "public" || !matchedPolicy.requireAuth) &&
             (isReadMethod || matchedPolicy.inspectBody === "none")));
+
+      const emptyUaPublicReadEligible =
+        matchedPolicy !== undefined &&
+        matchedPolicy.scope === "public" &&
+        !matchedPolicy.requireAuth &&
+        matchedPolicy.checkIds === "none" &&
+        isReadMethod &&
+        authTransportClean &&
+        rawUa.trim() === "";
 
       const mediaReadEligible =
         matchedPolicy !== undefined &&
@@ -985,6 +994,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         matchedPolicy !== undefined &&
         (browserDirectEligible ||
           trustedNativeEligible ||
+          emptyUaPublicReadEligible ||
           mediaReadEligible ||
           verifiedBotEligible ||
           (authTransportClean &&
@@ -995,11 +1005,35 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       let bodyHasBoundary = false;
       let bodyClean = true;
       let bodyHadProseMatch = false;
+      let bodyForBurst: string | undefined = rawBody;
       if (!isReadMethod && (matchedPolicy !== undefined || inspectBodiesEnabled)) {
-        const read = await ensureRawBody();
+        const reqCt = (request.headers.get("content-type") ?? "").toLowerCase();
+        let bodyForScreen: string | undefined;
+        if (
+          matchedPolicy !== undefined &&
+          reqCt.includes("multipart") &&
+          authKey !== "anon" &&
+          request.body !== null
+        ) {
+          try {
+            const clonedBody = request.clone().body;
+            if (clonedBody) {
+              bodyForScreen = await readStreamBounded(
+                clonedBody,
+                MAX_MULTIPART_PREFIX_BYTES,
+                true,
+              );
+            }
+          } catch {
+            bodyForScreen = undefined;
+          }
+        } else {
+          bodyForScreen = await ensureRawBody();
+        }
+        bodyForBurst = bodyForScreen;
         const screen = screenAndExtractBody(
           request,
-          read,
+          bodyForScreen,
           matchedPolicy?.inspectBody ?? "screen",
           {
             isAuthenticated: authKey !== "anon",
@@ -1032,6 +1066,21 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       );
       localIdHint = idEval.hint;
 
+      const directEligible =
+        browserDirectEligible ||
+        trustedNativeEligible ||
+        emptyUaPublicReadEligible ||
+        mediaReadEligible ||
+        verifiedBotEligible;
+      const effectiveMaxRpm =
+        matchedPolicy !== undefined &&
+        emptyUaPublicReadEligible &&
+        !browserDirectEligible &&
+        !trustedNativeEligible &&
+        !verifiedBotEligible
+          ? Math.min(matchedPolicy.maxRpmPerIp, 30)
+          : matchedPolicy?.maxRpmPerIp ?? 0;
+
       if (
         matchedPolicy &&
         hasClientLease &&
@@ -1039,18 +1088,15 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         bodyClean &&
         idEval.allowLocal &&
         screenHeadersAndQuery(request, request.url) &&
-        (!peerIp || gate.checkIpRate(peerIp, matchedPolicy.maxRpmPerIp, now, authKey, uaHash)) &&
+        (!peerIp || gate.checkIpRate(peerIp, effectiveMaxRpm, now, authKey, uaHash)) &&
         (isReadMethod ||
           !peerIp ||
           matchedPolicy.inspectBody === "none" ||
-          gate.checkMutationBurst(peerIp, method, norm.path, rawBody, now)) &&
+          gate.checkMutationBurst(peerIp, method, norm.path, bodyForBurst, now)) &&
         (!bodyHadProseMatch || gate.checkProseBurst(peerIp, authKey, now))
       ) {
         if (
-          browserDirectEligible ||
-          trustedNativeEligible ||
-          mediaReadEligible ||
-          verifiedBotEligible ||
+          directEligible ||
           (peerIp !== undefined && gate.consumeClientLease(peerIp, authKey, uaHash, now))
         ) {
           if (allIds.length > 0 && authKey !== "anon") {
@@ -1251,6 +1297,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       decisionId: wire.decisionId,
       peerIp,
       observe: wire.observe,
+      ...(wire.templatePolicy?.reportOn4xx ? { reportOn4xx: true } : {}),
       localAuthKey: authKey,
     };
   }
@@ -1289,7 +1336,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
             now,
             evaluation.reportOn4xx ? AUTH_ERROR_LEASE_COOLDOWN_MS : ERROR_LEASE_COOLDOWN_MS,
           );
-          if (!wasHot && reqOrigin && getEdgeCacheStorage()) {
+          if (!wasHot && errDecision.reportToEdge && reqOrigin && getEdgeCacheStorage()) {
             scheduleTask(propagateHotIpToEdgeCache(reqOrigin, evaluation.peerIp, now), waitUntil);
           }
         }
@@ -1387,18 +1434,18 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     const reqMethod = _request.method.toUpperCase();
     const isReadReq = reqMethod === "GET" || reqMethod === "HEAD";
     let reportBecauseError = !alwaysReport && Boolean(directive?.reportOnError) && isClient4xx;
-    if (reportBecauseError && isReadReq && response.status === 401 && evaluation.peerIp) {
+    if (reportBecauseError && evaluation.peerIp) {
       const errDec = gate.recordLocalError(
         evaluation.peerIp,
         reqMethod,
         pathnameFromUrl(_request.url),
-        401,
-        false,
+        response.status,
+        Boolean(evaluation.reportOn4xx),
         Date.now(),
       );
-      if (errDec.read401Count < 4) {
-        reportBecauseError = false;
-      }
+      reportBecauseError =
+        errDec.reportToEdge ||
+        (isReadReq && response.status === 401 && errDec.read401Count >= 4);
     }
     const canExtractIds =
       !isWebSocketUpgrade &&
