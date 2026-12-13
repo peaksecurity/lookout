@@ -1351,6 +1351,7 @@ export function createLocalGateState(): LocalGateState {
       const curSub = stableJwtSubFromAuthKey(authKey);
       let allSeenBySelf = true;
       let anyCrossSession = false;
+      let anyDualTransportForward = false;
       let anyAuthStrip = false;
       let anyUnseenLowEntropy = false;
 
@@ -1363,14 +1364,39 @@ export function createLocalGateState(): LocalGateState {
         if (owner && now - owner.updatedAt < IP_ID_TTL_MS) {
           if (authKey === "anon" && owner.hasAuthed) {
             anyAuthStrip = true;
-          } else if (authKey !== "anon" && !seenBySelf) {
+          } else if (
+            authKey !== "anon" &&
+            !seenBySelf &&
+            !owner.authKeys.has(authKey)
+          ) {
             const diffAuth = [...owner.authKeys].some((k) => k !== authKey);
             const diffSub =
               curSub !== undefined &&
               owner.jwtSubs.size > 0 &&
               [...owner.jwtSubs].some((s) => s !== curSub);
-            if (diffSub || (diffAuth && !(checkMode === "media" && isHighEntropyLocalId(raw)))) {
+            const isHighEntropy = isHighEntropyLocalId(raw);
+            const isPureDualTransport =
+              isHighEntropy &&
+              !diffSub &&
+              ((authKey.startsWith("auth:") &&
+                [...owner.authKeys].some((k) => k.startsWith("cookie:")) &&
+                ![...owner.authKeys].some(
+                  (k) => k.startsWith("auth:") && k !== authKey,
+                )) ||
+                (authKey.startsWith("cookie:") &&
+                  [...owner.authKeys].some((k) => k.startsWith("auth:")) &&
+                  ![...owner.authKeys].some(
+                    (k) => k.startsWith("cookie:") && k !== authKey,
+                  )));
+            if (
+              diffSub ||
+              (diffAuth &&
+                !isPureDualTransport &&
+                !(checkMode === "media" && isHighEntropy))
+            ) {
               anyCrossSession = true;
+            } else if (isPureDualTransport) {
+              anyDualTransportForward = true;
             }
           }
         }
@@ -1389,7 +1415,7 @@ export function createLocalGateState(): LocalGateState {
       if (anyCrossSession) {
         return { allowLocal: false, hint: { crossSession: true } };
       }
-      if (anyUnseenLowEntropy) {
+      if (anyDualTransportForward || anyUnseenLowEntropy) {
         return { allowLocal: false };
       }
       return {

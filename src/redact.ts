@@ -82,7 +82,10 @@ const linkNumericIdRe =
   /(?:href|action|url|path)["'=:\s]+[^"'\s>]{0,200}\/([1-9]\d{0,11})(?=[/?#"'\s]|$)/gi;
 
 const sensitiveQueryParamRe =
-  /(?:^|[_-])(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|auth|authorization|jwt|session(?:[_-]?id)?|sid|sig|signature|hmac|nonce|state|code|code[_-]?verifier|otp|totp|mfa|pin|reset|verify|verification|magic|invite|key|private[_-]?key|credential|email|phone|ssn|card)(?:$|[_-])/i;
+  /(?:^|[_-])(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|ticket|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|auth|authorization|jwt|session(?:[_-]?id)?|sid|sig|signature|hmac|nonce|state|code|code[_-]?verifier|otp|totp|mfa|pin|reset|verify|verification|magic|invite|key|private[_-]?key|credential|email|phone|ssn|card)(?:$|[_-])/i;
+
+const signedQueryParamRe =
+  /^(?:ticket|sig|signature|x-amz-signature|x-goog-signature|sas|token|access_token)$/i;
 
 const sensitiveBodySnakeKeyRe =
   /(?:^|[_-])(?:pass(?:word|wd|code|phrase)?|pwd|new[_-]?pass(?:word)?|current[_-]?pass(?:word)?|old[_-]?pass(?:word)?|confirm[_-]?pass(?:word)?|secret|client[_-]?secret|api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|id[_-]?token|csrf|xsrf|otp|totp|mfa(?:[_-]?code)?|pin|recovery[_-]?code|backup[_-]?code|ssn|social[_-]?security|tax[_-]?id|card(?:[_-]?number)?|pan|cvv|cvc|csc|expiry|iban|routing[_-]?number|account[_-]?number|bank[_-]?account|private[_-]?key|seed[_-]?phrase|mnemonic|credential|authorization|cookie|email|phone)(?:$|[_-])/i;
@@ -165,7 +168,12 @@ export function sanitizeUrlForWire(rawUrl: string): string {
       // keep rawKey
     }
     if (sensitiveQueryParamRe.test(decodedKey) && rawVal.length > 0) {
-      sanitizedPairs.push(`${rawKey}=_lk_redacted_${sha256Hex(rawVal, 12)}`);
+      const isSignedCap =
+        signedQueryParamRe.test(decodedKey) &&
+        rawVal.length >= 16 &&
+        new Set(rawVal.toLowerCase()).size >= 6;
+      const prefix = isSignedCap ? "_lk_signed_" : "_lk_redacted_";
+      sanitizedPairs.push(`${rawKey}=${prefix}${sha256Hex(rawVal, 12)}`);
     } else {
       sanitizedPairs.push(part);
     }
