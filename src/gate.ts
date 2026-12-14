@@ -1351,6 +1351,7 @@ export function createLocalGateState(): LocalGateState {
       const curSub = stableJwtSubFromAuthKey(authKey);
       let allSeenBySelf = true;
       let anyCrossSession = false;
+      let anyDiffSub = false;
       let anyDualTransportForward = false;
       let anyAuthStrip = false;
       let anyUnseenLowEntropy = false;
@@ -1374,6 +1375,11 @@ export function createLocalGateState(): LocalGateState {
               curSub !== undefined &&
               owner.jwtSubs.size > 0 &&
               [...owner.jwtSubs].some((s) => s !== curSub);
+            const sameSub =
+              curSub !== undefined &&
+              owner.jwtSubs.size > 0 &&
+              owner.jwtSubs.has(curSub) &&
+              !diffSub;
             const isHighEntropy = isHighEntropyLocalId(raw);
             const isPureDualTransport =
               isHighEntropy &&
@@ -1391,10 +1397,12 @@ export function createLocalGateState(): LocalGateState {
             if (
               diffSub ||
               (diffAuth &&
+                !sameSub &&
                 !isPureDualTransport &&
                 !(checkMode === "media" && isHighEntropy))
             ) {
               anyCrossSession = true;
+              if (diffSub) anyDiffSub = true;
             } else if (isPureDualTransport) {
               anyDualTransportForward = true;
             }
@@ -1413,7 +1421,12 @@ export function createLocalGateState(): LocalGateState {
         return { allowLocal: false, hint: { authStrip: true } };
       }
       if (anyCrossSession) {
-        return { allowLocal: false, hint: { crossSession: true } };
+        return {
+          allowLocal: false,
+          hint: anyDiffSub
+            ? { crossSession: true, diffSub: true }
+            : { crossSession: true },
+        };
       }
       if (anyDualTransportForward || anyUnseenLowEntropy) {
         return { allowLocal: false };

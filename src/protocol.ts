@@ -39,6 +39,8 @@ export interface LocalIdHint {
   readonly seenBySelf?: boolean | undefined;
   /** True when another authenticated session on this IP previously received or accessed the requested ID. */
   readonly crossSession?: boolean | undefined;
+  /** True when the SDK observed differing stable JWT subject fingerprints on this IP for the requested ID. */
+  readonly diffSub?: boolean | undefined;
   /** True when an authenticated session on this IP previously accessed the requested ID and this call is anonymous. */
   readonly authStrip?: boolean | undefined;
 }
