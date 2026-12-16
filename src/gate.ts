@@ -52,7 +52,7 @@ const embeddedHexHashRe = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?:[^0-9a-f]|$)/i;
 
 // Paths that must always reach Lookout Edge and never match a local template lease.
 const nonLeaseablePathRe =
-  /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.github(?:\/|$)|\.gitlab(?:-ci\.ya?ml$|\/|$)|\.circleci(?:\/|$)|\.travis\.ya?ml$|\.svn(?:\/|$)|\.hg(?:\/|$)|\.vscode(?:\/|$)|\.idea(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|\.kube(?:\/|$)|\.npmrc$|\.ds_store$|wp-config\.php|phpinfo\.php|web\.config$|server-status|actuator(?:\/|$)|_profiler(?:\/|$)|graphql(?:\/|$)|mcp(?:\/|$)|admin(?:\/|$)|debug(?:\/|$)|internal(?:\/|$)|exports?(?:\/|$|\.[a-z0-9]+$)|webhooks?(?:\/|$)|openapi\.(?:json|ya?ml)|swagger(?:\.json|-ui)|api-docs(?:\/|$))|\.(?:map|php[3457]?|phtml|sql|bak|jsp|aspx?)$/i;
+  /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.github(?:\/|$)|\.gitlab(?:-ci\.ya?ml$|\/|$)|\.circleci(?:\/|$)|\.travis\.ya?ml$|\.svn(?:\/|$)|\.hg(?:\/|$)|\.vscode(?:\/|$)|\.idea(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|\.kube(?:\/|$)|\.npmrc$|\.ds_store$|\.(?:bash|zsh|sh|ash|mysql|psql)_history$|\.(?:credentials|ftpconfig|remote-sync\.json|gem\/credentials|configuration\.php)$|(?:config\/)?master\.key$|(?:config\/)?credentials\.ya?ml\.enc$|user_secrets\.ya?ml$|config\.env$|env\.json$|wp-config\.php|phpinfo\.php|web\.config$|server-status|actuator(?:\/|$)|_profiler(?:\/|$)|graphql(?:\/|$)|mcp(?:\/|$)|admin(?:\/|$)|debug(?:\/|$)|internal(?:\/|$)|exports?(?:\/|$|\.[a-z0-9]+$)|webhooks?(?:\/|$)|openapi\.(?:json|ya?ml)|swagger(?:\.json|-ui)|api-docs(?:\/|$))|\.(?:map|php[3457]?|phtml|sql(?:\.(?:gz|bz2|xz))?|bak|jsp|aspx?)$/i;
 
 const boundaryIdValues = new Set([
   "0",
