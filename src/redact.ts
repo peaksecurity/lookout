@@ -72,6 +72,12 @@ const allowedWireHeaders = [
 
 const proxyHeaders = ["x-forwarded-for", "x-real-ip"] as const;
 
+const customStaticAuthHeaderRe =
+  /^(?:api[-_]?key|ocp-apim-subscription-key|cf-access-(?:client-secret|jwt-assertion)|x-gitlab-token|x-(?:[a-z0-9-]+-)?(?:api[-_]?key|actions-key|admin-key|auth-key|access-key|service-key|internal-key|secret-key|private-key|master-key|bot-key|worker-key|webhook-key|functions-key|subscription-key|dev-key|client-key|server-key|app-key|operator-key|machine-key|auth-token|access-token|service-token|internal-token|admin-token|webhook-token|bot-token|api-token|secret))$/i;
+
+const customWebhookSigHeaderRe =
+  /^(?:(?:stripe|svix|webhook|paddle|linear|resend|clerk|shopify|twilio|slack|github|gitlab|vercel|discord|intercom|zendesk|hubspot|mailgun|sendgrid|postmark|adyen|square|braintree|paypal|box|dropbox|docusign|typeform|cal|calendly)-signature(?:-\d+)?|x-(?:hub|slack|twilio|shopify|vercel|linear|github|gitlab|webhook|signature|hmac|ed25519|rsa|ecdsa)[a-z0-9-]*(?:signature|hmac)[a-z0-9-]*|x-[a-z0-9-]+-(?:signature|hmac)(?:-(?:256|512|sha1|sha256|sha512|v\d+))?)$/i;
+
 const opaqueIdRe =
   /\b(?:(?:usr|user|org|tenant|inv|invoice|proj|project|doc|file|job|exp|ord|order|acct|cust|team|ws|wh|thr|thread|msg|tkt)_[a-z0-9-]{1,48}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
 
@@ -535,6 +541,30 @@ export function buildSanitizedHeaders(
   const apiKey = headers.get("x-api-key");
   if (apiKey) {
     out["x-api-key"] = `redacted:${sha256Hex(apiKey.trim(), 16)}`;
+  }
+
+  if (!out["authorization"] && !out["x-api-key"] && !out["cookie"]) {
+    let staticPairs: string[] | undefined;
+    let sigNames: string[] | undefined;
+    for (const [rawName, rawVal] of headers.entries()) {
+      const val = rawVal.trim();
+      if (!val) continue;
+      const name = rawName.toLowerCase();
+      if (customStaticAuthHeaderRe.test(name)) {
+        if (!staticPairs) staticPairs = [];
+        if (staticPairs.length < 8) staticPairs.push(`${name}=${val}`);
+      } else if (customWebhookSigHeaderRe.test(name)) {
+        if (!sigNames) sigNames = [];
+        if (sigNames.length < 8) sigNames.push(name);
+      }
+    }
+    if (staticPairs && staticPairs.length > 0) {
+      staticPairs.sort();
+      out["x-lookout-custom-auth"] = `key:${sha256Hex(staticPairs.join("\0"), 16)}`;
+    } else if (sigNames && sigNames.length > 0) {
+      sigNames.sort();
+      out["x-lookout-custom-auth"] = `sig:${sha256Hex(sigNames.join(","), 16)}`;
+    }
   }
 
   return out;

@@ -275,6 +275,7 @@ function buildIpLeaseKey(
     headers["authorization"] ?? "",
     headers["cookie"] ?? "",
     headers["x-api-key"] ?? "",
+    headers["x-lookout-custom-auth"] ?? "",
     headers["user-agent"] ?? "",
     headers["origin"] ?? "",
     headers["sec-fetch-site"] ?? "",

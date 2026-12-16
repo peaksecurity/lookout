@@ -822,6 +822,8 @@ export function authKeyFromSanitizedHeaders(
     const m = /_lk_session=([0-9a-f]+)/i.exec(cookie);
     if (m?.[1]) return `cookie:${m[1]}`;
   }
+  const customAuth = headers["x-lookout-custom-auth"];
+  if (customAuth) return `custom:${customAuth}`;
   return "anon";
 }
 
