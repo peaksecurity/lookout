@@ -1391,15 +1391,18 @@ export function createLocalGateState(): LocalGateState {
         return rec.policy;
       }
       if (m === "GET" || m === "HEAD") {
-        const prefixMatch = /^\/([a-z][a-z0-9-]{1,31})\/(.+)$/.exec(template);
+        const prefixMatch = /^\/([a-z][a-z0-9-]{0,31})\/(.+)$/.exec(template);
         if (prefixMatch?.[1] && prefixMatch[2]) {
           const subSegs = prefixMatch[2].split("/");
           const lastSeg = subSegs[subSegs.length - 1] ?? "";
           const hasDisallowedSub = subSegs.some(
             (seg) =>
+              !seg ||
+              seg.startsWith(".") ||
               /^(?:api|v\d+|auth|admin|internal|debug|graphql|mcp|rpc|rest|exports?|webhooks?|users?|accounts?|billing|settings|orders?|invoices?|\{id\})$/i.test(
                 seg,
-              ) || /^-?\d+$/.test(seg),
+              ) ||
+              /^-?\d+$/.test(seg),
           );
           if (lastSeg && !hasDisallowedSub && !/\.[a-z0-9]{1,8}$/i.test(lastSeg)) {
             const prefixTpl = `/${prefixMatch[1]}/{slug}`;
@@ -1414,6 +1417,8 @@ export function createLocalGateState(): LocalGateState {
                 continue;
               }
               if (rec.policy.scope === "public" && !rec.policy.requireAuth) {
+                templates.delete(key);
+                templates.set(key, rec);
                 return rec.policy;
               }
             }
