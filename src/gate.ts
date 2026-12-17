@@ -224,6 +224,20 @@ function rawPathname(rawUrl: string): string {
   return match?.[1] || "/";
 }
 
+const nonEntityQueryIdSnakeRe =
+  /^(?:guest|anon(?:ymous)?|experiment|variant|arm|assignment|device|install(?:ation)?|correlation|request|trace)(?:_[a-z0-9]+)*_id$|^[a-z0-9_]+_(?:assignment|experiment|variant|arm|device|install(?:ation)?|correlation|request|trace)_id$/i;
+const nonEntityQueryIdCamelRe =
+  /^(?:guest|anon(?:ymous)?|experiment|variant|arm|assignment|device|install(?:ation)?|correlation|request|trace)(?:[A-Z][a-zA-Z0-9]*)?Id$|^[a-z][a-zA-Z0-9]*(?:Assignment|Experiment|Variant|Arm|Device|Install(?:ation)?|Correlation|Request|Trace)Id$/;
+const privateEntityQueryTermRe =
+  /(?:^|_)(?:user|account|customer|org|organization|tenant|invoice|order|payment|subscription|member|owner|profile|billing|export|file|document|doc|conversation|thread|message|project|workspace|ticket|record|report)(?:$|_)|(?:User|Account|Customer|Org|Organization|Tenant|Invoice|Order|Payment|Subscription|Member|Owner|Profile|Billing|Export|File|Document|Doc|Conversation|Thread|Message|Project|Workspace|Ticket|Record|Report)/;
+
+function isNonEntityQueryIdKey(key: string): boolean {
+  return (
+    (nonEntityQueryIdSnakeRe.test(key) || nonEntityQueryIdCamelRe.test(key)) &&
+    !privateEntityQueryTermRe.test(key)
+  );
+}
+
 export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
   const raw = rawPathname(rawUrl);
   let parsed: URL;
@@ -367,14 +381,15 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
   for (const [key, val] of parsed.searchParams.entries()) {
     const k = key.toLowerCase();
     if (
-      k === "id" ||
-      k.endsWith("_id") ||
-      /[a-z0-9]Id$/.test(key) ||
-      k === "uuid" ||
-      k === "tenant" ||
-      k === "org" ||
-      k === "account" ||
-      k === "user"
+      !isNonEntityQueryIdKey(key) &&
+      (k === "id" ||
+        k.endsWith("_id") ||
+        /[a-z0-9]Id$/.test(key) ||
+        k === "uuid" ||
+        k === "tenant" ||
+        k === "org" ||
+        k === "account" ||
+        k === "user")
     ) {
       if (val.length > 0 && val.length <= 128) {
         const lowerVal = val.toLowerCase();
@@ -1491,15 +1506,12 @@ export function createLocalGateState(): LocalGateState {
             !owner.authKeys.has(authKey)
           ) {
             const diffAuth = [...owner.authKeys].some((k) => k !== authKey);
+            const sameSub =
+              curSub !== undefined && owner.jwtSubs.has(curSub);
             const diffSub =
               curSub !== undefined &&
               owner.jwtSubs.size > 0 &&
-              [...owner.jwtSubs].some((s) => s !== curSub);
-            const sameSub =
-              curSub !== undefined &&
-              owner.jwtSubs.size > 0 &&
-              owner.jwtSubs.has(curSub) &&
-              !diffSub;
+              !sameSub;
             const isHighEntropy = isHighEntropyLocalId(raw);
             const isPureDualTransport =
               isHighEntropy &&
