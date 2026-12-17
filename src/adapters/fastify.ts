@@ -27,7 +27,7 @@ export interface FastifyLikeReply {
 
 export interface FastifyLikeInstance {
   addHook(
-    name: "onRequest",
+    name: "onRequest" | "preHandler",
     hook: (request: FastifyLikeRequest, reply: FastifyLikeReply) => Promise<unknown>,
   ): unknown;
   addHook(
@@ -82,15 +82,45 @@ function serializeBody(body: unknown): string | undefined {
   }
 }
 
+function defaultFastifyPeerIp(
+  req: FastifyLikeRequest,
+  trustProxy: boolean,
+): string | undefined {
+  if (trustProxy) {
+    if (req.ip) return req.ip;
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string") {
+      const first = xff.split(",")[0]?.trim();
+      if (first) return first;
+    }
+    const realIp = req.headers["x-real-ip"];
+    if (typeof realIp === "string" && realIp.trim()) return realIp.trim();
+  }
+  return req.socket?.remoteAddress ?? req.ip;
+}
+
+function isBodyBearingMethod(method: string): boolean {
+  const m = method.toUpperCase();
+  return m !== "GET" && m !== "HEAD" && m !== "OPTIONS";
+}
+
 /**
  * Zero-dependency Fastify plugin adapter. Register at root scope:
  * `app.register(lookout({ apiKey: process.env.LOOKOUT_API_KEY! }))`.
+ *
+ * Evaluates reads in `onRequest` and body-bearing requests in `preHandler`
+ * (after Fastify's body parser populates `request.body`).
  */
 export function lookout(
   clientOrConfig: LookoutClient | LookoutConfig,
   options: FastifyAdapterOptions = {},
 ): FastifyPlugin {
-  const client = resolveClient(clientOrConfig);
+  const trustProxy =
+    !("handleFetch" in clientOrConfig) && Boolean(clientOrConfig.trustProxy);
+  const client = resolveClient(clientOrConfig, {
+    observeStatus: true,
+    observeBody: false,
+  });
 
   const plugin = async (instance: FastifyLikeInstance) => {
     const pending = new WeakMap<
@@ -98,14 +128,18 @@ export function lookout(
       { readonly evaluation: LookoutEvaluation; readonly request: Request }
     >();
 
-    instance.addHook("onRequest", async (req, reply) => {
+    const runEvaluate = async (
+      req: FastifyLikeRequest,
+      reply: FastifyLikeReply,
+    ): Promise<unknown> => {
+      if (pending.has(req)) return undefined;
       const request = new Request(buildUrl(req), {
         method: req.method || "GET",
         headers: toHeaders(req),
       });
       const peerIp = options.peerIp
         ? options.peerIp(req)
-        : req.socket?.remoteAddress ?? req.ip;
+        : defaultFastifyPeerIp(req, trustProxy);
       const transport = options.transport?.(req);
       const bodyText = serializeBody(req.body);
 
@@ -124,6 +158,18 @@ export function lookout(
       }
       pending.set(req, { evaluation, request });
       return undefined;
+    };
+
+    instance.addHook("onRequest", async (req, reply) => {
+      if (isBodyBearingMethod(req.method || "GET")) {
+        return undefined;
+      }
+      return runEvaluate(req, reply);
+    });
+
+    instance.addHook("preHandler", async (req, reply) => {
+      if (pending.has(req)) return undefined;
+      return runEvaluate(req, reply);
     });
 
     instance.addHook("onResponse", async (req, reply) => {

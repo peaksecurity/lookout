@@ -21,9 +21,10 @@
 
 ```bash
 npm install @peaksec/lookout
+npx @peaksec/lookout init
 ```
 
-Drop `lookout(...)` into your app in three lines:
+Drop `lookout(...)` into your app in three lines (using a coding agent? Point it at [`AGENT_SETUP.md`](./AGENT_SETUP.md)):
 
 ### Cloudflare Workers
 
@@ -60,9 +61,13 @@ app.use(lookout({ apiKey: process.env.LOOKOUT_API_KEY! }));
 import { lookout } from "@peaksec/lookout/fastify";
 app.register(lookout({ apiKey: process.env.LOOKOUT_API_KEY! }));
 
-// Hono
+// Hono (Cloudflare Workers or Node/Bun)
 import { lookout } from "@peaksec/lookout/hono";
-app.use("*", lookout({ apiKey: process.env.LOOKOUT_API_KEY! }));
+app.use("*", lookout((env: { LOOKOUT_API_KEY: string }) => ({ apiKey: env.LOOKOUT_API_KEY })));
+
+// Next.js App Router API route (optional full response-body ID observation)
+import { lookoutRoute } from "@peaksec/lookout/next";
+export const POST = lookoutRoute({ apiKey: process.env.LOOKOUT_API_KEY! }, async (req) => ...);
 
 // Node http
 import { createServer } from "node:http";
@@ -95,7 +100,7 @@ flowchart LR
 ```
 
 - **Zero user impact:** Real browsers, authenticated API clients, streamed SSR pages, WebSockets, and verified crawlers pass through byte-for-byte untouched — even from a shared office or carrier NAT IP actively running a scan.
-- **Zero rules to write or maintain:** Lookout learns your application's normal routes and traffic patterns automatically, with no regex rulesets or allowlists to babysit.
+- **Zero rules to write or maintain:** Lookout learns your application's normal routes, traffic patterns, and app-matched canary trap endpoints automatically, with no regex rulesets or allowlists to babysit.
 - **Safe rollout with Observe mode:** Start in `observe` mode to inspect detections against live traffic without changing a single response, then switch to `enforce` by swapping your API key — no code deploy needed.
 
 ---
@@ -134,6 +139,11 @@ Benchmarked end-to-end across **10 live autonomous AI pentest runs** against ide
 | `augmentScannerBundles` | `false` | Opt-in: append strictly validated non-executable route comments to `.js` bundles for flagged automated clients. Customer `.js` files are untouched when `false`. |
 | `localCache` | `true` | Honor server-issued short-TTL local leases for verified clean reads (zero network hops; instantly evicted on error or flag). |
 | `skipPaths` | `[]` | Path prefixes bypassed locally without an edge check (e.g. webhooks or `/health`). Clean static media and CORS `OPTIONS` preflights are bypassed automatically. |
+| `authCookies` | — | Optional exact session cookie names (or `prefix*` for chunked cookies) when using custom session cookies alongside rotating UI cookies. |
+| `authHeaders` | — | Optional custom auth header names (e.g. `["x-hq-key"]`) hashed locally before transmission. |
+| `prosePaths` | — | Optional path prefixes where authenticated users submit code, HTML, SQL, or shell text (e.g. `["/v1/chat", "/v1/speech/tts"]`). |
+| `alertWebhookUrl` | — | Optional Slack or webhook URL notified asynchronously (deduped per peer IP) on canary traps and high-confidence blocks. |
+| `onAlert` | — | Optional async callback invoked (deduped per peer IP) on canary traps and high-confidence blocks. |
 | `trustProxy` | `false` | Forward `x-forwarded-for` / `x-real-ip` when deployed behind a trusted proxy. |
 | `enabled` | `true` | Boolean or `() => boolean` instant kill switch. |
 | `fetch` | `globalThis.fetch` | Custom `fetch` implementation (e.g. Cloudflare Service Binding). |

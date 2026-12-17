@@ -31,6 +31,8 @@ const leaseDisqualifyingHeaders = [
   "x-edge-assessor-token",
 ] as const;
 
+const proxyToleratedLeaseHeaders = new Set(["x-forwarded-host", "x-host"]);
+
 const suspiciousPreflightPathRe = /\.\.|%2e|%00|\\/i;
 
 /**
@@ -64,8 +66,6 @@ const allowedWireHeaders = [
   "x-http-method",
   "x-file-name",
   "x-filename",
-  "x-service-actor",
-  "x-correlation-tenant",
   "x-lookout-assessor-token",
   "x-edge-assessor-token",
 ] as const;
@@ -332,8 +332,12 @@ export function buildSafeScriptComment(
   return lines.join("\n");
 }
 
-export function hasLeaseDisqualifyingHeaders(headers: Headers): boolean {
+export function hasLeaseDisqualifyingHeaders(
+  headers: Headers,
+  trustProxy = false,
+): boolean {
   for (const name of leaseDisqualifyingHeaders) {
+    if (trustProxy && proxyToleratedLeaseHeaders.has(name)) continue;
     if (headers.has(name)) return true;
   }
   return false;
@@ -345,7 +349,10 @@ export function hasLeaseDisqualifyingHeaders(headers: Headers): boolean {
  * locally with zero network hops. Non-CORS `OPTIONS` probes still reach the
  * edge API.
  */
-export function isCorsPreflightRequest(request: Request): boolean {
+export function isCorsPreflightRequest(
+  request: Request,
+  trustProxy = false,
+): boolean {
   if (request.method !== "OPTIONS") return false;
   if (
     !request.headers.get("origin") ||
@@ -353,7 +360,7 @@ export function isCorsPreflightRequest(request: Request): boolean {
   ) {
     return false;
   }
-  if (hasLeaseDisqualifyingHeaders(request.headers)) return false;
+  if (hasLeaseDisqualifyingHeaders(request.headers, trustProxy)) return false;
   try {
     const url = new URL(request.url);
     return !suspiciousPreflightPathRe.test(url.pathname);
@@ -457,15 +464,36 @@ function redactAuthorization(raw: string): string {
   return `Redacted ${digest}`;
 }
 
+function matchesConfiguredCookie(
+  name: string,
+  authCookies: readonly string[],
+): boolean {
+  for (const pattern of authCookies) {
+    if (pattern.endsWith("*")) {
+      const prefix = pattern.slice(0, -1);
+      if (prefix && name.startsWith(prefix)) return true;
+    } else if (name === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Redacts customer session cookies locally. Only Lookout's optional `_pk_bt`
  * continuity token passes through; application session cookies are collapsed
  * into a single one-way SHA-256 fingerprint while common analytics, CDN, and
- * UI preference cookies are ignored.
+ * UI preference cookies are ignored. When `authCookies` is configured, ONLY
+ * matching cookie names (preserving exact case and `*` chunk prefixes) are
+ * hashed into the session fingerprint.
  */
-function redactCookie(raw: string): string | undefined {
+function redactCookie(
+  raw: string,
+  authCookies?: readonly string[],
+): string | undefined {
   let continuity: string | undefined;
   const appPairs: string[] = [];
+  const hasExplicitAuthCookies = Boolean(authCookies && authCookies.length > 0);
 
   for (const part of raw.split(";")) {
     const trimmed = part.trim();
@@ -476,7 +504,12 @@ function redactCookie(raw: string): string | undefined {
     }
     const eq = trimmed.indexOf("=");
     const name = eq >= 0 ? trimmed.slice(0, eq).trim() : trimmed;
-    if (!name || nonSessionCookieRe.test(name)) continue;
+    if (!name) continue;
+    if (hasExplicitAuthCookies) {
+      if (!matchesConfiguredCookie(name, authCookies!)) continue;
+    } else if (nonSessionCookieRe.test(name)) {
+      continue;
+    }
     appPairs.push(trimmed);
   }
 
@@ -499,9 +532,15 @@ function redactReferer(raw: string): string | undefined {
   }
 }
 
+export interface SanitizeHeaderOptions {
+  readonly authCookies?: readonly string[] | undefined;
+  readonly authHeaders?: ReadonlySet<string> | undefined;
+}
+
 export function buildSanitizedHeaders(
   headers: Headers,
   trustProxy: boolean,
+  options?: SanitizeHeaderOptions,
 ): Record<string, string> {
   const out: Record<string, string> = {};
 
@@ -534,7 +573,7 @@ export function buildSanitizedHeaders(
 
   const cookie = headers.get("cookie");
   if (cookie) {
-    const safeCookie = redactCookie(cookie);
+    const safeCookie = redactCookie(cookie, options?.authCookies);
     if (safeCookie) out["cookie"] = safeCookie;
   }
 
@@ -546,11 +585,12 @@ export function buildSanitizedHeaders(
   if (!out["authorization"] && !out["x-api-key"] && !out["cookie"]) {
     let staticPairs: string[] | undefined;
     let sigNames: string[] | undefined;
+    const explicitAuthHeaders = options?.authHeaders;
     for (const [rawName, rawVal] of headers.entries()) {
       const val = rawVal.trim();
       if (!val) continue;
       const name = rawName.toLowerCase();
-      if (customStaticAuthHeaderRe.test(name)) {
+      if (explicitAuthHeaders?.has(name) || customStaticAuthHeaderRe.test(name)) {
         if (!staticPairs) staticPairs = [];
         if (staticPairs.length < 8) staticPairs.push(`${name}=${val}`);
       } else if (customWebhookSigHeaderRe.test(name)) {

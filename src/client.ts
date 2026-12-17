@@ -15,6 +15,8 @@ import type {
   EvaluateWireResponse,
   LeaseDirective,
   LocalIdHint,
+  LocalMissReason,
+  LookoutAlertEvent,
   LookoutRequestMeta,
   ObserveDirective,
   ObserveWireRequest,
@@ -32,6 +34,7 @@ import {
   isStaticMediaRequest,
   sanitizeBodyForWire,
   sanitizeUrlForWire,
+  type SanitizeHeaderOptions,
 } from "./redact";
 
 export const DEFAULT_ENDPOINT = "https://edge.lookout.peaksecurity.us";
@@ -68,6 +71,19 @@ export interface LookoutConfig {
   readonly augmentScannerBundles?: boolean | undefined;
   /** Optional path prefixes to bypass locally without calling Lookout. */
   readonly skipPaths?: readonly string[] | undefined;
+  /**
+   * Optional exact session cookie names (or `prefix*` for chunked cookies).
+   * When omitted, Lookout automatically hashes session cookies while ignoring
+   * common analytics, consent, and UI preference cookies.
+   */
+  readonly authCookies?: readonly string[] | undefined;
+  /** Optional custom authentication header names (e.g. `["x-hq-key"]`) hashed locally. */
+  readonly authHeaders?: readonly string[] | undefined;
+  /**
+   * Optional path prefixes where authenticated users legitimately submit code,
+   * HTML, SQL, or shell prose (e.g. `["/v1/chat", "/v1/speech/tts"]`).
+   */
+  readonly prosePaths?: readonly string[] | undefined;
   /** Enable server-governed local fast-path leases and template caching. Default: true. */
   readonly localCache?: boolean | undefined;
   /** Share synced policy snapshots across isolates in the same edge PoP via Cache API when available. Default: true. */
@@ -76,8 +92,17 @@ export interface LookoutConfig {
   readonly enabled?: boolean | (() => boolean) | undefined;
   /** Custom Fetch implementation (e.g. Cloudflare Service Binding or test harness). */
   readonly fetch?: ((input: string | URL | Request, init?: RequestInit) => Promise<Response>) | undefined;
+  /** Optional hook notified asynchronously (deduped per peer IP) on canary traps and high-confidence blocks. */
+  readonly onAlert?: ((event: LookoutAlertEvent) => void | Promise<void>) | undefined;
+  /** Optional Slack/webhook URL notified asynchronously (deduped per peer IP) on canary traps and high-confidence blocks. */
+  readonly alertWebhookUrl?: string | undefined;
   /** Optional hook notified when the SDK fails open on a transport error. */
   readonly onError?: ((error: unknown) => void) | undefined;
+  /** @internal Adapter-supplied observation capabilities. */
+  readonly _adapterCapabilities?: {
+    readonly observeStatus?: boolean | undefined;
+    readonly observeBody?: boolean | undefined;
+  } | undefined;
 }
 
 export interface LookoutEvaluation {
@@ -91,6 +116,7 @@ export interface LookoutEvaluation {
   readonly extractLocalIds?: boolean | undefined;
   readonly reportOn4xx?: boolean | undefined;
   readonly localAuthKey?: string | undefined;
+  readonly pendingAccessedIds?: readonly string[] | undefined;
 }
 
 export interface LookoutClient {
@@ -165,6 +191,9 @@ const EDGE_CACHE_HOT_TTL_SEC = 300;
 const EDGE_CACHE_WRITE_THROTTLE_MS = 15_000;
 const EDGE_CACHE_NAME = "lookout:policy:v1";
 const BOOTSTRAP_RETRY_MS = 30_000;
+const TELEMETRY_FLUSH_ALLOWS = 500;
+const ALERT_DEDUPE_TTL_MS = 900_000;
+const MAX_ALERT_DEDUPE = 512;
 const DEFAULT_STRIP_HEADERS = ["x-lookout-assessor-token", "x-edge-assessor-token"] as const;
 
 function originFromUrl(rawUrl: string): string | undefined {
@@ -247,6 +276,32 @@ async function readStreamBounded(
   }
 }
 
+function extractMultipartSafeText(prefix: string): string | undefined {
+  if (!prefix) return undefined;
+  const parts: string[] = [];
+  const headerMatches = prefix.matchAll(/content-disposition\s*:[^\r\n]{1,512}/gi);
+  for (const match of headerMatches) {
+    const line = match[0];
+    if (/filename\*?=/i.test(line)) {
+      parts.push(line);
+      continue;
+    }
+    if (match.index !== undefined) {
+      const after = prefix.slice(match.index + line.length, match.index + line.length + 1024);
+      const sep = after.indexOf("\r\n\r\n");
+      const sepLen = sep >= 0 ? 4 : 2;
+      const altSep = sep >= 0 ? sep : after.indexOf("\n\n");
+      if (altSep >= 0) {
+        const val = after.slice(altSep + sepLen).split(/\r?\n--/, 1)[0]?.trim() ?? "";
+        parts.push(val ? `${line}\n${val}` : line);
+      } else {
+        parts.push(line);
+      }
+    }
+  }
+  return parts.length > 0 ? parts.join("\n") : undefined;
+}
+
 function isInspectableContentType(request: Request): boolean {
   if (request.method === "GET" || request.method === "HEAD" || request.body === null) {
     return false;
@@ -320,16 +375,35 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const redactBodyFields = config.redactBodyFields;
   const augmentScannerBundles = config.augmentScannerBundles ?? false;
   const skipPaths = config.skipPaths ?? [];
+  const prosePaths = config.prosePaths ?? [];
+  const sanitizeHeaderOptions: SanitizeHeaderOptions | undefined =
+    (config.authCookies && config.authCookies.length > 0) ||
+    (config.authHeaders && config.authHeaders.length > 0)
+      ? {
+          authCookies: config.authCookies,
+          authHeaders:
+            config.authHeaders && config.authHeaders.length > 0
+              ? new Set(config.authHeaders.map((h) => h.trim().toLowerCase()).filter(Boolean))
+              : undefined,
+        }
+      : undefined;
   const localCacheEnabled = config.localCache ?? true;
   const edgeCacheEnabled = config.edgeCache ?? true;
   const fetchImpl = config.fetch ?? ((input, init) => fetch(input, init));
   const authHeader = `Bearer ${config.apiKey.trim()}`;
   const policyCacheKey = sha256Hex(`lookout:policy:v1:${endpoint}:${config.apiKey.trim()}`, 24);
+  const adapterCaps = config._adapterCapabilities;
   const capabilities: ClientCapabilities = {
     conditionalObserve: true,
     localLease: localCacheEnabled,
     ...(localCacheEnabled ? { templateLease: true, localIdTracking: true } : {}),
     ...(augmentScannerBundles ? { scriptHints: true } : {}),
+    ...(adapterCaps?.observeStatus !== undefined
+      ? { observeStatus: adapterCaps.observeStatus }
+      : {}),
+    ...(adapterCaps?.observeBody !== undefined
+      ? { observeBody: adapterCaps.observeBody }
+      : {}),
   };
 
   // Brownout-aware circuit breaker: trips on consecutive errors OR >=40% failure
@@ -348,8 +422,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const peerLeaseKeys = new Map<string, Set<string>>();
   const hotPeerIps = new Map<string, number>();
   const gate = createLocalGateState();
+  const recentAlerts = new Map<string, number>();
   let pendingLocalAllows = 0;
   let lastSyncAt = 0;
+  let lastRemoteSyncAt = 0;
   let syncInFlight = false;
   let hasCompletedSync = false;
   let lastOrigin: string | undefined;
@@ -513,6 +589,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         return false;
       }
       lastSyncAt = curNow;
+      if (lastRemoteSyncAt === 0) lastRemoteSyncAt = curNow;
       return true;
     } catch {
       lastEdgeHydrateMissAt = Date.now();
@@ -534,6 +611,69 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   function isEnabled(): boolean {
     if (typeof config.enabled === "function") return config.enabled();
     return config.enabled ?? true;
+  }
+
+  function matchesProsePath(pathname: string): boolean {
+    if (prosePaths.length === 0) return false;
+    return prosePaths.some((prefix) => pathname.startsWith(prefix));
+  }
+
+  function dispatchAlertIfNeeded(
+    peerIp: string | undefined,
+    method: string,
+    path: string,
+    status: number,
+    alert: { readonly severity: "high" | "critical"; readonly kind: "canary" | "probe" | "attack" },
+    now: number,
+    waitUntil?: (promise: Promise<unknown>) => void,
+  ): void {
+    if (!config.onAlert && !config.alertWebhookUrl) return;
+    const dedupeKey = `${peerIp ?? "anon"}:${alert.kind}`;
+    const prevAt = recentAlerts.get(dedupeKey);
+    if (prevAt !== undefined && now - prevAt < ALERT_DEDUPE_TTL_MS) return;
+    if (recentAlerts.size >= MAX_ALERT_DEDUPE) {
+      const oldest = recentAlerts.keys().next().value;
+      if (oldest !== undefined) recentAlerts.delete(oldest);
+    }
+    recentAlerts.set(dedupeKey, now);
+
+    const event: LookoutAlertEvent = {
+      severity: alert.severity,
+      kind: alert.kind,
+      method,
+      path,
+      status,
+      timestamp: new Date(now).toISOString(),
+    };
+    const task = (async () => {
+      if (config.onAlert) {
+        try {
+          await config.onAlert(event);
+        } catch {
+          // Alert callbacks must never impact customer traffic.
+        }
+      }
+      if (config.alertWebhookUrl) {
+        try {
+          await fetchWithTimeout(
+            fetchImpl,
+            config.alertWebhookUrl,
+            {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                text: `[Lookout ${event.severity.toUpperCase()}] ${event.kind} blocked: ${event.method} ${event.path} (${event.status})`,
+                ...event,
+              }),
+            },
+            observeTimeoutMs,
+          );
+        } catch {
+          // Webhook delivery is best-effort.
+        }
+      }
+    })();
+    scheduleTask(task, waitUntil);
   }
 
   function matchesSkipPath(urlString: string): boolean {
@@ -711,17 +851,25 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     if (requestOrigin) lastOrigin = requestOrigin;
     const effectiveOrigin = requestOrigin ?? lastOrigin;
     const useEdgeCache = Boolean(effectiveOrigin && getEdgeCacheStorage());
+    const remoteIntervalMs =
+      (gate.hasSyncedHotIps() ? HOT_SYNC_INTERVAL_MS : SYNC_INTERVAL_MS) + syncJitterMs;
+    const needsTelemetryFlush =
+      hasCompletedSync &&
+      pendingLocalAllows > 0 &&
+      (pendingLocalAllows >= TELEMETRY_FLUSH_ALLOWS ||
+        now - lastRemoteSyncAt >= remoteIntervalMs);
     const intervalMs =
       hasCompletedSync && gate.hasTemplates()
         ? useEdgeCache
           ? EDGE_CACHE_READ_MS + edgeReadJitterMs
-          : (gate.hasSyncedHotIps() ? HOT_SYNC_INTERVAL_MS : SYNC_INTERVAL_MS) + syncJitterMs
+          : remoteIntervalMs
         : BOOTSTRAP_RETRY_MS;
     if (
       !localCacheEnabled ||
       syncInFlight ||
       circuitOpenUntil > now ||
       (!forceBootstrap &&
+        !needsTelemetryFlush &&
         (pendingLocalAllows <= 0 || now - lastSyncAt < intervalMs))
     ) {
       return;
@@ -731,7 +879,12 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
     const syncTask = (async () => {
       try {
-        if (useEdgeCache && effectiveOrigin && (!forceBootstrap || hasCompletedSync)) {
+        if (
+          useEdgeCache &&
+          effectiveOrigin &&
+          !needsTelemetryFlush &&
+          (!forceBootstrap || hasCompletedSync)
+        ) {
           const cached = await readEdgePolicyCache(effectiveOrigin);
           if (tryApplyEdgePolicy(cached, Date.now())) {
             return;
@@ -740,6 +893,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
         const batchAllows = pendingLocalAllows;
         pendingLocalAllows = 0;
+        lastRemoteSyncAt = Date.now();
         const reqBody: SyncWireRequest = {
           v: 1,
           localAllows: batchAllows,
@@ -811,9 +965,10 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       return { action: "allow" };
     }
     if (
-      isCorsPreflightRequest(request) ||
+      isCorsPreflightRequest(request, trustProxy) ||
       isStaticMediaRequest(request) ||
-      matchesSkipPath(request.url)
+      matchesSkipPath(request.url) ||
+      pathnameFromUrl(request.url).startsWith("/__lk_policy_v1/")
     ) {
       return { action: "allow" };
     }
@@ -832,10 +987,14 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       await hydrateFromEdgeCache(requestOrigin, now);
     }
     const peerHot = isPeerHot(peerIp, now);
-    const disqualifyingHeaders = hasLeaseDisqualifyingHeaders(request.headers);
+    const disqualifyingHeaders = hasLeaseDisqualifyingHeaders(request.headers, trustProxy);
     const leaseEligible = localCacheEnabled && isReadMethod && !disqualifyingHeaders && !peerHot;
 
-    const sanitizedHeaders = buildSanitizedHeaders(request.headers, trustProxy);
+    const sanitizedHeaders = buildSanitizedHeaders(
+      request.headers,
+      trustProxy,
+      sanitizeHeaderOptions,
+    );
     const authKey = authKeyFromSanitizedHeaders(sanitizedHeaders);
     const uaHash = sha256Hex(sanitizedHeaders["user-agent"] ?? "", 12);
 
@@ -886,6 +1045,27 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     const ensureRawBody = async (): Promise<string | undefined> => {
       if (bodyReadAttempted) return rawBody;
       bodyReadAttempted = true;
+      if (inspectBodiesEnabled && request.method !== "GET" && request.method !== "HEAD" && request.body !== null) {
+        const reqCtLower = (request.headers.get("content-type") ?? "").toLowerCase();
+        if (reqCtLower.includes("multipart")) {
+          try {
+            const clonedBody = request.clone().body;
+            if (clonedBody) {
+              const prefix = await readStreamBounded(
+                clonedBody,
+                MAX_MULTIPART_PREFIX_BYTES,
+                true,
+              );
+              if (prefix !== undefined) {
+                rawBody = extractMultipartSafeText(prefix);
+              }
+            }
+          } catch {
+            rawBody = undefined;
+          }
+          return rawBody;
+        }
+      }
       if (inspectBodiesEnabled && isInspectableContentType(request)) {
         try {
           const rawLen = request.headers.get("content-length");
@@ -920,9 +1100,14 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     // the server has vetted the client and learned the route template.
     let localIdHint: LocalIdHint | undefined;
     let requestIdsForRecord: readonly string[] = [];
+    let localMissReason: LocalMissReason | undefined = localCacheEnabled
+      ? undefined
+      : "disabled";
     const norm = localCacheEnabled ? normalizeLocalPath(request.url) : undefined;
 
-    if (localCacheEnabled && norm && !norm.anomalous) {
+    if (localCacheEnabled && (!norm || norm.anomalous)) {
+      localMissReason = "anom";
+    } else if (localCacheEnabled && norm && !norm.anomalous) {
       const matchedPolicy = !peerHot && !disqualifyingHeaders
         ? gate.matchTemplatePolicy(method, norm.host, norm.template, now)
         : undefined;
@@ -1039,6 +1224,8 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           {
             isAuthenticated: authKey !== "anon",
             truncated: bodyWasTruncated,
+            isProseRoute: matchesProsePath(norm.path),
+            requestHost: norm.host,
           },
         );
         bodyClean = screen.clean;
@@ -1082,38 +1269,51 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           ? Math.min(matchedPolicy.maxRpmPerIp, 30)
           : matchedPolicy?.maxRpmPerIp ?? 0;
 
-      if (
-        matchedPolicy &&
-        hasClientLease &&
-        (!matchedPolicy.requireAuth || authKey !== "anon") &&
-        bodyClean &&
-        idEval.allowLocal &&
-        screenHeadersAndQuery(request, request.url) &&
-        (!peerIp || gate.checkIpRate(peerIp, effectiveMaxRpm, now, authKey, uaHash)) &&
-        (isReadMethod ||
-          !peerIp ||
-          matchedPolicy.inspectBody === "none" ||
-          gate.checkMutationBurst(peerIp, method, norm.path, bodyForBurst, now)) &&
-        (!bodyHadProseMatch || gate.checkProseBurst(peerIp, authKey, now))
+      if (!matchedPolicy) {
+        if (peerHot) localMissReason = "hot";
+        else if (disqualifyingHeaders) localMissReason = "hdr";
+        else if (!hasCompletedSync && !gate.hasTemplates()) localMissReason = "cold";
+        else localMissReason = "no_tpl";
+      } else if (matchedPolicy.requireAuth && authKey === "anon") {
+        localMissReason = "auth";
+      } else if (!hasClientLease) {
+        localMissReason = "client";
+      } else if (!bodyClean) {
+        localMissReason = "body";
+      } else if (!idEval.allowLocal) {
+        localMissReason = "id";
+      } else if (!screenHeadersAndQuery(request, request.url, trustProxy)) {
+        localMissReason = "hdr";
+      } else if (peerIp && !gate.checkIpRate(peerIp, effectiveMaxRpm, now, authKey, uaHash)) {
+        localMissReason = "rate";
+      } else if (
+        !isReadMethod &&
+        peerIp &&
+        matchedPolicy.inspectBody !== "none" &&
+        !gate.checkMutationBurst(peerIp, method, norm.path, bodyForBurst, now)
       ) {
-        if (
-          directEligible ||
-          (peerIp !== undefined && gate.consumeClientLease(peerIp, authKey, uaHash, now))
-        ) {
-          if (allIds.length > 0 && authKey !== "anon") {
-            gate.recordAccessedIds(peerIp, authKey, allIds, now);
-          }
-          pendingLocalAllows += 1;
-          return {
-            action: "allow",
-            peerIp,
-            observe: { report: false, stripHeaders: DEFAULT_STRIP_HEADERS },
-            leased: true,
-            extractLocalIds: matchedPolicy.extractIds,
-            reportOn4xx: matchedPolicy.reportOn4xx,
-            localAuthKey: authKey,
-          };
-        }
+        localMissReason = "burst";
+      } else if (bodyHadProseMatch && !gate.checkProseBurst(peerIp, authKey, now)) {
+        localMissReason = "prose";
+      } else if (
+        directEligible ||
+        (peerIp !== undefined && gate.consumeClientLease(peerIp, authKey, uaHash, now))
+      ) {
+        pendingLocalAllows += 1;
+        return {
+          action: "allow",
+          peerIp,
+          observe: { report: false, stripHeaders: DEFAULT_STRIP_HEADERS },
+          leased: true,
+          extractLocalIds: matchedPolicy.extractIds,
+          reportOn4xx: matchedPolicy.reportOn4xx,
+          localAuthKey: authKey,
+          ...(allIds.length > 0 && authKey !== "anon"
+            ? { pendingAccessedIds: allIds }
+            : {}),
+        };
+      } else {
+        localMissReason = "client";
       }
     }
 
@@ -1129,7 +1329,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     let body: string | undefined;
     if (inspectBodiesEnabled) {
       const read = await ensureRawBody();
-      if (read !== undefined && !bodyWasTruncated) {
+      if (read !== undefined) {
         body = sanitizeBodyForWire(request, read, redactBodyFields);
       }
     }
@@ -1144,6 +1344,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       ...(meta.transport ? { transport: meta.transport } : {}),
       ...(body !== undefined ? { body } : {}),
       ...(localIdHint ? { localIdHint } : {}),
+      ...(localMissReason ? { localMissReason } : {}),
       capabilities,
     };
 
@@ -1183,6 +1384,17 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       markPeerHot(peerIp, respNow);
       if (!wasHot && requestOrigin && getEdgeCacheStorage()) {
         scheduleTask(propagateHotIpToEdgeCache(requestOrigin, peerIp, respNow), meta.waitUntil);
+      }
+      if (wire.alert) {
+        dispatchAlertIfNeeded(
+          peerIp,
+          method,
+          pathnameFromUrl(request.url),
+          wire.status,
+          wire.alert,
+          respNow,
+          meta.waitUntil,
+        );
       }
       const delayMs = Math.max(0, Math.min(wire.delayMs || 0, MAX_LOCAL_DELAY_MS));
       if (delayMs > 0) {
@@ -1261,9 +1473,6 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           catalogGrew = true;
         }
       }
-      if (requestIdsForRecord.length > 0 && authKey !== "anon") {
-        gate.recordAccessedIds(peerIp, authKey, requestIdsForRecord, postNow);
-      }
       if (
         lastSyncAt === 0 ||
         ((!hasCompletedSync || !gate.hasTemplates()) && postNow - lastSyncAt >= BOOTSTRAP_RETRY_MS)
@@ -1300,6 +1509,9 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       observe: wire.observe,
       ...(wire.templatePolicy?.reportOn4xx ? { reportOn4xx: true } : {}),
       localAuthKey: authKey,
+      ...(requestIdsForRecord.length > 0 && authKey !== "anon"
+        ? { pendingAccessedIds: requestIdsForRecord }
+        : {}),
     };
   }
 
@@ -1312,6 +1524,23 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     const isWebSocketUpgrade = response.status === 101;
     const contentType = response.headers.get("content-type") ?? "";
     const lowerCt = contentType.toLowerCase();
+
+    if (
+      localCacheEnabled &&
+      response.status >= 200 &&
+      response.status < 400 &&
+      evaluation.pendingAccessedIds &&
+      evaluation.pendingAccessedIds.length > 0 &&
+      evaluation.localAuthKey &&
+      evaluation.localAuthKey !== "anon"
+    ) {
+      gate.recordAccessedIds(
+        evaluation.peerIp,
+        evaluation.localAuthKey,
+        evaluation.pendingAccessedIds,
+        Date.now(),
+      );
+    }
 
     if (evaluation.leased) {
       const now = Date.now();
@@ -1355,7 +1584,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
             leasedError: {
               method: reqMethod,
               url: sanitizeUrlForWire(_request.url),
-              headers: buildSanitizedHeaders(_request.headers, trustProxy),
+              headers: buildSanitizedHeaders(_request.headers, trustProxy, sanitizeHeaderOptions),
             },
           };
           const errTask = fetchWithTimeout(
@@ -1636,8 +1865,19 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
 
 export function resolveClient(
   clientOrConfig: LookoutClient | LookoutConfig,
+  defaultCapabilities?: {
+    readonly observeStatus?: boolean | undefined;
+    readonly observeBody?: boolean | undefined;
+  },
 ): LookoutClient {
-  return "handleFetch" in clientOrConfig
-    ? clientOrConfig
-    : createLookoutClient(clientOrConfig);
+  if ("handleFetch" in clientOrConfig) {
+    return clientOrConfig;
+  }
+  if (defaultCapabilities && !clientOrConfig._adapterCapabilities) {
+    return createLookoutClient({
+      ...clientOrConfig,
+      _adapterCapabilities: defaultCapabilities,
+    });
+  }
+  return createLookoutClient(clientOrConfig);
 }

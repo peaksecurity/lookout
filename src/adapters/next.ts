@@ -4,6 +4,10 @@ import {
   type LookoutConfig,
 } from "../client";
 import type { LookoutRequestMeta, LookoutTransport } from "../protocol";
+import {
+  extractCloudflareTransport,
+  type CloudflareRequest,
+} from "./cloudflare";
 
 export interface NextFetchEventLike {
   waitUntil?(promise: Promise<unknown>): void;
@@ -19,21 +23,41 @@ export type NextMiddleware = (
   event?: NextFetchEventLike,
 ) => Promise<Response>;
 
+export type NextRouteHandler<Ctx = unknown> = (
+  request: Request,
+  context: Ctx,
+) => Promise<Response> | Response;
+
 function nextPass(setCookie?: string): Response {
   const headers = new Headers({ "x-middleware-next": "1" });
   if (setCookie) headers.append("set-cookie", setCookie);
   return new Response(null, { headers });
 }
 
-function defaultPeerIp(request: Request): string | undefined {
-  const req = request as Request & { readonly ip?: unknown };
+function defaultPeerIp(request: Request, trustProxy: boolean): string | undefined {
+  const req = request as CloudflareRequest & { readonly ip?: unknown };
   if (typeof req.ip === "string" && req.ip) return req.ip;
-  return (
-    request.headers.get("cf-connecting-ip") ??
-    request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ??
-    request.headers.get("x-real-ip") ??
-    undefined
-  );
+  if (req.cf) {
+    const cfIp = request.headers.get("cf-connecting-ip");
+    if (cfIp) return cfIp;
+  }
+  const onVercel =
+    typeof process !== "undefined" &&
+    Boolean(process.env?.VERCEL || process.env?.VERCEL_ENV);
+  if (onVercel) {
+    const vercelIp = request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
+    if (vercelIp) return vercelIp;
+  }
+  if (trustProxy) {
+    return (
+      request.headers.get("cf-connecting-ip") ??
+      request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ??
+      request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
+      request.headers.get("x-real-ip") ??
+      undefined
+    );
+  }
+  return undefined;
 }
 
 /**
@@ -49,7 +73,12 @@ export function lookout(
   clientOrConfig: LookoutClient | LookoutConfig,
   options: NextAdapterOptions = {},
 ): NextMiddleware {
-  const client = resolveClient(clientOrConfig);
+  const trustProxy =
+    !("handleFetch" in clientOrConfig) && Boolean(clientOrConfig.trustProxy);
+  const client = resolveClient(clientOrConfig, {
+    observeStatus: false,
+    observeBody: false,
+  });
 
   return async (
     request: Request,
@@ -61,8 +90,12 @@ export function lookout(
         : undefined;
 
     const meta: LookoutRequestMeta = {
-      peerIp: (options.peerIp ?? defaultPeerIp)(request),
-      transport: options.transport?.(request),
+      peerIp: options.peerIp
+        ? options.peerIp(request)
+        : defaultPeerIp(request, trustProxy),
+      transport: options.transport
+        ? options.transport(request)
+        : extractCloudflareTransport(request),
       waitUntil,
     };
 
@@ -72,5 +105,35 @@ export function lookout(
     }
 
     return nextPass(evaluation.observe?.setCookie);
+  };
+}
+
+/**
+ * Wraps a Next.js App Router Route Handler (`GET`, `POST`, etc.) with full
+ * post-response status and resource-ID observation (recommended for sensitive
+ * API routes when paired with or instead of Edge Middleware).
+ */
+export function lookoutRoute<Ctx = unknown>(
+  clientOrConfig: LookoutClient | LookoutConfig,
+  handler: NextRouteHandler<Ctx>,
+  options: NextAdapterOptions = {},
+): NextRouteHandler<Ctx> {
+  const trustProxy =
+    !("handleFetch" in clientOrConfig) && Boolean(clientOrConfig.trustProxy);
+  const client = resolveClient(clientOrConfig, {
+    observeStatus: true,
+    observeBody: true,
+  });
+
+  return (request: Request, context: Ctx) => {
+    const meta: LookoutRequestMeta = {
+      peerIp: options.peerIp
+        ? options.peerIp(request)
+        : defaultPeerIp(request, trustProxy),
+      transport: options.transport
+        ? options.transport(request)
+        : extractCloudflareTransport(request),
+    };
+    return client.handleFetch(request, (req) => handler(req, context), meta);
   };
 }

@@ -32,6 +32,10 @@ export interface ClientCapabilities {
   readonly localIdTracking?: boolean | undefined;
   /** Opt-in: customer enabled non-executable comment hints on automated JS bundle fetches. */
   readonly scriptHints?: boolean | undefined;
+  /** True when the active adapter can report origin HTTP status codes after the handler runs. */
+  readonly observeStatus?: boolean | undefined;
+  /** True when the active adapter can inspect origin response bodies locally for seen resource IDs. */
+  readonly observeBody?: boolean | undefined;
 }
 
 export interface LocalIdHint {
@@ -43,6 +47,33 @@ export interface LocalIdHint {
   readonly diffSub?: boolean | undefined;
   /** True when an authenticated session on this IP previously accessed the requested ID and this call is anonymous. */
   readonly authStrip?: boolean | undefined;
+}
+
+export type LocalMissReason =
+  | "disabled"
+  | "cold"
+  | "hot"
+  | "anom"
+  | "no_tpl"
+  | "hdr"
+  | "client"
+  | "auth"
+  | "body"
+  | "id"
+  | "rate"
+  | "burst"
+  | "prose";
+
+export interface LookoutAlertDirective {
+  readonly severity: "high" | "critical";
+  readonly kind: "canary" | "probe" | "attack";
+}
+
+export interface LookoutAlertEvent extends LookoutAlertDirective {
+  readonly method: string;
+  readonly path: string;
+  readonly status: number;
+  readonly timestamp: string;
 }
 
 export interface ScriptHintsDirective {
@@ -62,6 +93,8 @@ export interface EvaluateWireRequest {
   readonly body?: string | undefined;
   readonly localIdHint?: LocalIdHint | undefined;
   readonly capabilities?: ClientCapabilities | undefined;
+  /** Compact diagnostic tag explaining why the request escalated past the local gate. */
+  readonly localMissReason?: LocalMissReason | undefined;
 }
 
 export interface LeaseDirective {
@@ -153,6 +186,8 @@ export type EvaluateWireResponse =
       readonly status: number;
       readonly headers: Readonly<Record<string, string>>;
       readonly body: string;
+      /** Optional high-signal alert metadata for client-side `onAlert` / webhook callbacks. */
+      readonly alert?: LookoutAlertDirective | undefined;
     };
 
 export interface LeasedErrorContext {

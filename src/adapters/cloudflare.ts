@@ -38,7 +38,7 @@ export interface CloudflareAdapterOptions {
   readonly transport?: ((request: Request) => LookoutTransport | undefined) | undefined;
 }
 
-function extractCloudflareTransport(
+export function extractCloudflareTransport(
   request: Request,
 ): LookoutTransport | undefined {
   const cf = (request as CloudflareRequest).cf;
@@ -87,7 +87,10 @@ export function lookout<Env = unknown, Ctx extends CloudflareExecutionContext = 
     if (!cachedClient) {
       const resolved =
         typeof clientOrConfig === "function" ? clientOrConfig(env) : clientOrConfig;
-      cachedClient = resolveClient(resolved);
+      cachedClient = resolveClient(resolved, {
+        observeStatus: true,
+        observeBody: true,
+      });
     }
 
     const waitUntil =

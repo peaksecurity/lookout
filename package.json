@@ -1,6 +1,6 @@
 {
   "name": "@peaksec/lookout",
-  "version": "0.4.9",
+  "version": "0.5.0",
   "description": "Zero-dependency edge defense SDK for Lookout by Peak Security — drop-in protection against autonomous AI pentest agents",
   "license": "MIT",
   "type": "module",
@@ -26,9 +26,13 @@
   "publishConfig": {
     "access": "public"
   },
+  "bin": {
+    "lookout": "./dist/cli.js"
+  },
   "files": [
     "dist",
     "README.md",
+    "AGENT_SETUP.md",
     "LICENSE"
   ],
   "exports": {

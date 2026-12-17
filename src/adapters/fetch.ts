@@ -24,7 +24,10 @@ export function lookout<H extends FetchHandler>(
   handler: H,
   options: FetchAdapterOptions = {},
 ): H {
-  const client = resolveClient(clientOrConfig);
+  const client = resolveClient(clientOrConfig, {
+    observeStatus: true,
+    observeBody: true,
+  });
 
   const wrapped = (request: Request, ...rest: readonly unknown[]) => {
     const meta: LookoutRequestMeta = {

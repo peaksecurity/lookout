@@ -4,6 +4,7 @@ import {
   type LookoutClient,
   type LookoutConfig,
 } from "../client";
+import type { LookoutTransport } from "../protocol";
 
 export interface ExpressLikeRequest extends IncomingMessage {
   readonly originalUrl?: string;
@@ -23,6 +24,13 @@ export type ExpressMiddleware = (
   res: ExpressLikeResponse,
   next: ExpressNext,
 ) => void;
+
+export interface ExpressAdapterOptions {
+  readonly peerIp?: ((req: ExpressLikeRequest) => string | undefined) | undefined;
+  readonly transport?:
+    | ((req: ExpressLikeRequest) => LookoutTransport | undefined)
+    | undefined;
+}
 
 function buildUrl(req: ExpressLikeRequest): string {
   const proto =
@@ -58,13 +66,37 @@ function serializeParsedBody(body: unknown): string | undefined {
   }
 }
 
+function defaultExpressPeerIp(
+  req: ExpressLikeRequest,
+  trustProxy: boolean,
+): string | undefined {
+  if (trustProxy) {
+    if (req.ip) return req.ip;
+    const xff = req.headers["x-forwarded-for"];
+    if (typeof xff === "string") {
+      const first = xff.split(",")[0]?.trim();
+      if (first) return first;
+    }
+    const realIp = req.headers["x-real-ip"];
+    if (typeof realIp === "string" && realIp.trim()) return realIp.trim();
+  }
+  return req.socket.remoteAddress;
+}
+
 /**
  * Zero-dependency Express / Connect middleware adapter.
+ * Mount after `express.json()` so parsed JSON bodies are inspected.
  */
 export function lookout(
   clientOrConfig: LookoutClient | LookoutConfig,
+  options: ExpressAdapterOptions = {},
 ): ExpressMiddleware {
-  const client = resolveClient(clientOrConfig);
+  const trustProxy =
+    !("handleFetch" in clientOrConfig) && Boolean(clientOrConfig.trustProxy);
+  const client = resolveClient(clientOrConfig, {
+    observeStatus: true,
+    observeBody: false,
+  });
 
   return (req, res, next) => {
     const request = new Request(buildUrl(req), {
@@ -72,9 +104,16 @@ export function lookout(
       headers: toHeaders(req),
     });
     const bodyText = serializeParsedBody(req.body);
+    const peerIp = options.peerIp
+      ? options.peerIp(req)
+      : defaultExpressPeerIp(req, trustProxy);
 
     void client
-      .evaluate(request, { peerIp: req.socket.remoteAddress }, bodyText)
+      .evaluate(
+        request,
+        { peerIp, transport: options.transport?.(req) },
+        bodyText,
+      )
       .then(async (evaluation) => {
         if (evaluation.response) {
           res.statusCode = evaluation.response.status;

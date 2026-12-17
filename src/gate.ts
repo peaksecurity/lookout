@@ -113,19 +113,24 @@ const bodyIdKeyRe =
 const strictNumericIdKeyRe = /^(?:id|[a-z0-9_]*_id|[a-z0-9]+Id)$/i;
 
 const suspiciousOriginOrRefererRe =
-  /(?:169\.254\.|metadata\.google|metadata\.goog|oast\.|oastify\.|interact\.sh|interactsh\.|burpcollaborator|canarytokens|cors-probe\.invalid|evil\.|attacker\.|probe\.|example\.(?:com|org|net))/i;
+  /(?:169\.254\.|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|metadata\.google|metadata\.goog|example\.(?:com|org|net)|\.invalid(?:[:/]|$))/i;
+
+const ssrfUrlKeyRe =
+  /(?:^|_)(?:url|uri|href|src|target|endpoint|callback|redirect|webhook|fetch|proxy|host|dest|destination)(?:$|_)|(?:Url|Uri|Href|Src|Target|Endpoint|Callback|Redirect|Webhook|Fetch|Proxy|Host)$/;
+
+const externalUrlValueRe = /^https?:\/\/([^/?#:]+)/i;
 
 const injectionScreenRe =
-  /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|focus|click)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|oast\.(?:pro|live|site|online|fun|me)|oastify\.com|interact\.sh|interactsh\.com|burpcollaborator\.net|canarytokens\.com|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/)+(?:all(?:\s|\/\*[^*]{0,32}\*\/)+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
+  /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|mouseenter|focus|focusin|focusout|click|auxclick|toggle|pointerenter|animationstart|beforeinput|input|change|submit|cut|copy|paste)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__globals__|__init__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/|\()+?(?:all(?:\s|\/\*[^*]{0,32}\*\/|\()+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|sleep\s+\d+|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|sleep\s+\d+|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
 
 const hardNonProseRe =
-  /(?:169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|oast\.(?:pro|live|site|online|fun|me)|oastify\.com|interact\.sh|interactsh\.com|burpcollaborator|canarytokens|<!entity\b|<!doctype\b[^>]*\[|__proto__|rO0AB[A-Za-z0-9+/=_-]{8,}|phar:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|expect:\/\/)/i;
+  /(?:169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|<!entity\b|<!doctype\b[^>]*\[|__proto__|rO0AB[A-Za-z0-9+/=_-]{8,}|phar:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|expect:\/\/)/i;
 
 const truncatedBodyTamperRe =
   /"(?:__proto__|prototype|\$(?:ne|gt|gte|lt|lte|regex|where|in|nin))"\s*:|"(?:isAdmin|is_admin|isSuperuser|is_superuser|isStaff|is_staff)"\s*:\s*true\b/i;
 
 const proseFieldKeyRe =
-  /^(?:content|prompts?|messages?|text|body|markdown|md|comment|description|notes?|code|snippet|document|article|post|reply|summary|bio|instructions|system_prompt|systemprompt|user_prompt|userprompt|input_text|inputtext|answer|question|transcript|utterance|excerpt|caption|feedback|conversation|turn|context|assistant|human|input|output|requests?|responses?|html|markup|rich_?text|richtext|title|subject)$/i;
+  /^(?:content|prompts?|messages?|text|body|markdown|md|comment|description|notes?|code|snippet|document|article|post|reply|summary|bio|instructions|system_prompt|systemprompt|user_prompt|userprompt|input_text|inputtext|answer|question|transcript|utterance|excerpt|caption|feedback|conversation|turn|context|assistant|human|input|output|requests?|responses?|html|markup|rich_?text|richtext)$/i;
 
 const structuralSnakeKeyRe =
   /(?:^|_)(?:id|url|uri|href|src|path|file|filename|host|hostname|domain|callback|redirect|endpoint|target|cmd|command|exec|shell|query|sql|filter|sort|order|table|column|model|email|username|slug|token|key|secret)(?:$|_)/i;
@@ -137,15 +142,15 @@ function isStructuralFieldKey(key: string): boolean {
   return structuralSnakeKeyRe.test(key) || structuralCamelSuffixRe.test(key);
 }
 
-function isNaturalLanguageProse(value: string): boolean {
-  if (value.length < 40) return false;
+function isNaturalLanguageProse(value: string, minChars = 40, minAlphaWords = 5): boolean {
+  if (value.length < minChars) return false;
   const words = value.trim().split(/\s+/);
-  if (words.length < 6) return false;
+  if (words.length < minAlphaWords) return false;
   let alphaWords = 0;
   for (const word of words) {
     if (/^[a-z]{2,20}[.,!?;:'"()]*$/i.test(word)) {
       alphaWords += 1;
-      if (alphaWords >= 5) return true;
+      if (alphaWords >= minAlphaWords) return true;
     }
   }
   return false;
@@ -177,12 +182,8 @@ export function isHighEntropyLocalId(value: string): boolean {
   if (!value || boundaryIdValues.has(value.toLowerCase())) return false;
   if (uuidRe.test(value)) return true;
   const lower = value.toLowerCase();
-  if (
-    /^[0-9a-f]{16,}$/.test(lower) &&
-    !/^([0-9a-f])\1+$/.test(lower) &&
-    new Set(lower).size >= 4
-  ) {
-    return true;
+  if (/^[0-9a-f]{16,}$/.test(lower)) {
+    return !/^([0-9a-f])\1+$/.test(lower) && new Set(lower).size >= 4;
   }
   const prefMatch = prefixedHighEntropyRe.exec(value);
   if (prefMatch?.[1]) {
@@ -200,7 +201,22 @@ export function isHighEntropyLocalId(value: string): boolean {
       return true;
     }
   }
-  return value.length >= 20 && isOpaqueHighEntropySegment(value);
+  return (
+    value.length >= 20 &&
+    isOpaqueHighEntropySegment(value) &&
+    new Set(lower).size >= 6
+  );
+}
+
+const wordYearSlugRe = /^[a-z]+-(?:199\d|20\d{2})$/i;
+
+function isOpaqueParentLocalSegment(seg: string): boolean {
+  if (embeddedUuidRe.test(seg)) return true;
+  if (seg.length < 16 || !isOpaqueHighEntropySegment(seg)) return false;
+  if (wordYearSlugRe.test(seg)) return false;
+  const hyphens = (seg.match(/-/g) ?? []).length;
+  if (hyphens > 1) return false;
+  return new Set(seg.toLowerCase()).size >= 6;
 }
 
 function rawPathname(rawUrl: string): string {
@@ -295,9 +311,15 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
     if (idx === 0 || !seg) return seg;
     if (uuidRe.test(seg) || hexIdRe.test(seg) || prefixedIdRe.test(seg)) {
       inDynamicOrMedia = true;
-      hasOpaqueParentId = true;
+      const isBoundary = boundaryIdValues.has(seg.toLowerCase());
+      if (
+        !isBoundary &&
+        (uuidRe.test(seg) || prefixedIdRe.test(seg) || isHighEntropyLocalId(seg))
+      ) {
+        hasOpaqueParentId = true;
+      }
       objectIds.push(seg);
-      if (boundaryIdValues.has(seg.toLowerCase())) hasBoundaryId = true;
+      if (isBoundary) hasBoundaryId = true;
       return "{id}";
     }
     if (numericIdRe.test(seg)) {
@@ -313,10 +335,12 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
     }
     if (dateSegmentRe.test(seg) || isOpaqueHighEntropySegment(seg)) {
       inDynamicOrMedia = true;
+      if (isOpaqueParentLocalSegment(seg)) hasOpaqueParentId = true;
       return "{id}";
     }
     if (embeddedUuidRe.test(seg)) {
       inDynamicOrMedia = true;
+      hasOpaqueParentId = true;
       const extMatch = templateFileExtRe.exec(seg);
       return extMatch?.[1] ? `{file}.${extMatch[1].toLowerCase()}` : "{id}";
     }
@@ -440,7 +464,7 @@ export function isCleanBrowserWithFetchMeta(
   ) {
     return false;
   }
-  if (/headless|playwright|puppeteer|selenium|webdriver|phantomjs/i.test(ua)) {
+  if (/headless|webdriver|phantom/i.test(ua)) {
     return false;
   }
   return true;
@@ -461,14 +485,14 @@ export function isCleanPublicBrowserHeaders(headers: Headers): boolean {
   ) {
     return false;
   }
-  if (/headless|playwright|puppeteer|selenium|webdriver|phantomjs/i.test(ua)) {
+  if (/headless|webdriver|phantom/i.test(ua)) {
     return false;
   }
   return true;
 }
 
 const nonMediaAutomationUaRe =
-  /(?:headless|playwright|puppeteer|selenium|webdriver|phantomjs|^curl\/|^wget\/|python-|urllib|aiohttp|go-http-client|libcurl|libwww-perl|^java\/|axios\/|undici|node-fetch|\bgot\/|^bun\/|^deno\/|http\.rb|faraday|restsharp|scrapy|httpx)/i;
+  /(?:headless|webdriver|phantom|^curl\/|^wget\/|python-|urllib|aiohttp|go-http-client|libcurl|libwww-perl|^java\/|axios\/|undici|node-fetch|\bgot\/|^bun\/|^deno\/|http\.rb|faraday|restsharp)/i;
 
 const knownMediaPlayerUaRe =
   /^(?:stagefright\/|applecoremedia\/|exoplayer|androidx\.media3|avfoundation|cfnetwork\/|dalvik\/|vlc\/|lavf\/)/i;
@@ -490,8 +514,26 @@ export function isCleanPublicMediaHeaders(headers: Headers): boolean {
   return false;
 }
 
-export function screenHeadersAndQuery(request: Request, rawUrl: string): boolean {
-  if (hasLeaseDisqualifyingHeaders(request.headers)) return false;
+function isSameSiteHostname(a: string, b: string): boolean {
+  const ha = a.toLowerCase();
+  const hb = b.toLowerCase();
+  if (!ha || !hb) return false;
+  if (ha === hb) return true;
+  const pa = ha.split(".");
+  const pb = hb.split(".");
+  if (pa.length < 2 || pb.length < 2) return false;
+  return (
+    pa[pa.length - 1] === pb[pb.length - 1] &&
+    pa[pa.length - 2] === pb[pb.length - 2]
+  );
+}
+
+export function screenHeadersAndQuery(
+  request: Request,
+  rawUrl: string,
+  trustProxy = false,
+): boolean {
+  if (hasLeaseDisqualifyingHeaders(request.headers, trustProxy)) return false;
   if ((request.headers.get("upgrade") ?? "").toLowerCase() === "websocket") {
     return false;
   }
@@ -500,10 +542,37 @@ export function screenHeadersAndQuery(request: Request, rawUrl: string): boolean
   }
   if (hasMalformedJwtHeader(request.headers.get("authorization"))) return false;
 
+  let reqHost = "";
+  try {
+    reqHost = new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  const isRead = request.method === "GET" || request.method === "HEAD";
   const referer = request.headers.get("referer");
-  if (referer && suspiciousOriginOrRefererRe.test(referer)) return false;
+  if (referer) {
+    if (suspiciousOriginOrRefererRe.test(referer)) return false;
+    if (!isRead) {
+      try {
+        const refHost = new URL(referer).hostname.toLowerCase();
+        if (refHost && reqHost && !isSameSiteHostname(refHost, reqHost)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
   const origin = request.headers.get("origin");
-  if (origin && suspiciousOriginOrRefererRe.test(origin)) return false;
+  if (origin) {
+    if (suspiciousOriginOrRefererRe.test(origin)) return false;
+    if (!isRead) {
+      try {
+        const origHost = new URL(origin).hostname.toLowerCase();
+        if (origHost && reqHost && !isSameSiteHostname(origHost, reqHost)) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
 
   const qIdx = rawUrl.indexOf("?");
   if (qIdx >= 0) {
@@ -527,6 +596,12 @@ export function screenHeadersAndQuery(request: Request, rawUrl: string): boolean
         if (sensitiveQueryNames.has(lowerKey)) return false;
         if (v.length > 512) return false;
         if (matchesInjectionScreen(v)) return false;
+        if (ssrfUrlKeyRe.test(k)) {
+          const urlMatch = externalUrlValueRe.exec(v.trim());
+          if (urlMatch?.[1] && !isSameSiteHostname(urlMatch[1], reqHost)) {
+            return false;
+          }
+        }
       }
     } catch {
       return false;
@@ -572,21 +647,22 @@ function isSuspiciousNumericTamper(key: string, val: unknown): boolean {
         : Number.NaN;
   if (!Number.isFinite(numeric)) return false;
   const isDiscount = /discount/i.test(key);
-  const isQty = /(?:^|_)(?:qty|quantity)(?:$|_)/i.test(key);
-  return numeric < 0 || (isQty && numeric === 0) || (isDiscount && numeric > 95);
+  return numeric < 0 || (isDiscount && numeric > 100);
 }
 
 export interface BodyScreenOptions {
   readonly isAuthenticated?: boolean | undefined;
   readonly truncated?: boolean | undefined;
+  readonly isProseRoute?: boolean | undefined;
+  readonly requestHost?: string | undefined;
 }
 
 function screenMultipartPrefix(prefix: string): boolean {
   if (!prefix) return false;
+  if (hardNonProseRe.test(prefix)) return false;
   const headerMatches = prefix.matchAll(/content-disposition\s*:[^\r\n]{1,512}/gi);
   for (const match of headerMatches) {
     const line = match[0];
-    if (hardNonProseRe.test(line)) return false;
     const fnMatch = /filename\*?=(?:UTF-8''|"?)([^";\r\n]+)/i.exec(line);
     if (fnMatch?.[1]) {
       const candidate = fnMatch[1].trim();
@@ -595,6 +671,16 @@ function screenMultipartPrefix(prefix: string): boolean {
         uploadExtScreenRe.test(candidate)
       ) {
         return false;
+      }
+    } else if (match.index !== undefined) {
+      // Non-file multipart form field: screen leading text value after header separator.
+      const afterHeader = prefix.slice(match.index + line.length, match.index + line.length + 1024);
+      const sep = afterHeader.indexOf("\r\n\r\n");
+      if (sep >= 0) {
+        const fieldBody = afterHeader.slice(sep + 4).split(/\r?\n--/, 1)[0] ?? "";
+        if (fieldBody && matchesInjectionScreen(fieldBody)) {
+          return false;
+        }
       }
     }
   }
@@ -651,13 +737,20 @@ export function screenAndExtractBody(
   }
 
   if (options?.truncated) {
-    // Large JSON/text bodies (> maxInspectBodyBytes) are not sent on the wire;
-    // screen the leading chunk for high-confidence injection & tamper markers.
-    if (truncatedBodyTamperRe.test(rawBody)) {
+    if (!options.isAuthenticated || truncatedBodyTamperRe.test(rawBody)) {
       return { clean: false, bodyIds: [], hasBoundaryId: false };
     }
-    if (!options.isAuthenticated && matchesInjectionScreen(rawBody)) {
-      return { clean: false, bodyIds: [], hasBoundaryId: false };
+    if (matchesInjectionScreen(rawBody)) {
+      const hasProseKey = /"(?:content|prompts?|messages?|text|body|markdown|comment|description|notes?|code|document|article|post|reply|summary|transcript|context|input|output|html)"\s*:/i.test(
+        rawBody.slice(0, 512),
+      );
+      const allowTruncatedProse =
+        Boolean(options.isProseRoute) ||
+        (hasProseKey && isNaturalLanguageProse(rawBody.slice(0, 2_048)));
+      if (!allowTruncatedProse) {
+        return { clean: false, bodyIds: [], hasBoundaryId: false };
+      }
+      return { clean: true, bodyIds: [], hasBoundaryId: false, hadProseMatch: true };
     }
     return { clean: true, bodyIds: [], hasBoundaryId: false };
   }
@@ -690,7 +783,12 @@ export function screenAndExtractBody(
             return;
           }
           if (matchesInjectionScreen(node)) {
-            if (allowProse && (inProseField || (allowFreeText && isNaturalLanguageProse(node)))) {
+            const allowProseBypass =
+              allowProse &&
+              (Boolean(options?.isProseRoute) ||
+                (inProseField && isNaturalLanguageProse(node, 24, 3)) ||
+                (allowFreeText && isNaturalLanguageProse(node, 40, 5)));
+            if (allowProseBypass) {
               hadProseMatch = true;
             } else {
               clean = false;
@@ -747,6 +845,19 @@ export function screenAndExtractBody(
         ) {
           clean = false;
           return;
+        }
+        if (
+          ssrfUrlKeyRe.test(k) &&
+          typeof v === "string"
+        ) {
+          const urlMatch = externalUrlValueRe.exec(v.trim());
+          if (
+            urlMatch?.[1] &&
+            (!options?.requestHost || !isSameSiteHostname(urlMatch[1], options.requestHost))
+          ) {
+            clean = false;
+            return;
+          }
         }
         const isStructural = isStructuralFieldKey(k);
         const childProse = isStructural ? false : inProseField || proseFieldKeyRe.test(k);
@@ -1258,8 +1369,15 @@ export function createLocalGateState(): LocalGateState {
       if (m === "GET" || m === "HEAD") {
         const prefixMatch = /^\/([a-z][a-z0-9-]{1,31})\/(.+)$/.exec(template);
         if (prefixMatch?.[1] && prefixMatch[2]) {
-          const lastSeg = prefixMatch[2].slice(prefixMatch[2].lastIndexOf("/") + 1);
-          if (lastSeg && !/\.[a-z0-9]{1,8}$/i.test(lastSeg)) {
+          const subSegs = prefixMatch[2].split("/");
+          const lastSeg = subSegs[subSegs.length - 1] ?? "";
+          const hasDisallowedSub = subSegs.some(
+            (seg) =>
+              /^(?:api|v\d+|auth|admin|internal|debug|graphql|mcp|rpc|rest|exports?|webhooks?|users?|accounts?|billing|settings|orders?|invoices?|\{id\})$/i.test(
+                seg,
+              ) || /^-?\d+$/.test(seg),
+          );
+          if (lastSeg && !hasDisallowedSub && !/\.[a-z0-9]{1,8}$/i.test(lastSeg)) {
             const prefixTpl = `/${prefixMatch[1]}/{slug}`;
             for (const key of [
               templateKey(m, lowerHost, prefixTpl),
@@ -1568,17 +1686,57 @@ export function createLocalGateState(): LocalGateState {
       bodyText: string | undefined,
       now: number,
     ): boolean {
-      const key = `${peerIp}\0${method}\0${path}\0${bodyText ? sha256Hex(bodyText, 12) : "0"}`;
-      const prev = mutationBursts.get(key) ?? [];
-      const recent = prev.filter((t) => now - t <= 250);
-      recent.push(now);
-      if (!mutationBursts.has(key) && mutationBursts.size >= MAX_MUTATION_KEYS) {
-        const oldest = mutationBursts.keys().next().value;
-        if (oldest !== undefined) mutationBursts.delete(oldest);
+      const exactKey = `${peerIp}\0${method}\0${path}\0${bodyText ? sha256Hex(bodyText, 12) : "0"}`;
+      let canonicalKey: string | undefined;
+      if (bodyText && bodyText.trimStart().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const entries: string[] = [];
+            let strippedNonces = 0;
+            for (const [k, v] of Object.entries(parsed)) {
+              if (/^(?:_?nonce|ts|timestamp|time|req(?:uest)?_?id|requestid|client_?id|clientid|trace_?id|traceid|correlation_?id|correlationid|idempotency_?key|idempotencykey|rand(?:om)?|uuid|seq|attempt|retry|pad(?:ding)?|junk|noise|dummy|salt|cache_?bust(?:er)?|cb|_|t|r|n|x\d*)$/i.test(k)) {
+                strippedNonces += 1;
+                continue;
+              }
+              if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+                entries.push(`${k}=${String(v).slice(0, 64)}`);
+              } else if (v !== null && v !== undefined) {
+                try {
+                  entries.push(`${k}=${JSON.stringify(v).slice(0, 128)}`);
+                } catch {
+                  // ignore
+                }
+              }
+              if (entries.length >= 8) break;
+            }
+            if (entries.length > 0) {
+              entries.sort();
+              canonicalKey = `${peerIp}\0${method}\0${path}\0c:${sha256Hex(entries.join("&"), 12)}`;
+            } else if (strippedNonces > 0) {
+              canonicalKey = `${peerIp}\0${method}\0${path}\0c:nonce_only`;
+            }
+          }
+        } catch {
+          // ignore
+        }
       }
-      mutationBursts.set(key, recent);
-      // 2+ identical mutations within 250ms always escalate to Lookout Edge.
-      return recent.length < 2;
+      const keys =
+        canonicalKey && canonicalKey !== exactKey ? [exactKey, canonicalKey] : [exactKey];
+      let ok = true;
+      for (const key of keys) {
+        const prev = mutationBursts.get(key) ?? [];
+        const recent = prev.filter((t) => now - t <= 250);
+        recent.push(now);
+        if (!mutationBursts.has(key) && mutationBursts.size >= MAX_MUTATION_KEYS) {
+          const oldest = mutationBursts.keys().next().value;
+          if (oldest !== undefined) mutationBursts.delete(oldest);
+        }
+        mutationBursts.set(key, recent);
+        if (recent.length >= 2) ok = false;
+      }
+      // 2+ identical (or nonce-padded) mutations within 250ms always escalate to Lookout Edge.
+      return ok;
     },
 
     checkProseBurst(
@@ -1587,17 +1745,23 @@ export function createLocalGateState(): LocalGateState {
       now: number,
     ): boolean {
       if (!peerIp || authKey === "anon") return false;
-      const key = `${peerIp}\0${authKey}`;
-      const prev = proseBursts.get(key) ?? [];
-      const recent = prev.filter((t) => now - t <= 20_000);
-      recent.push(now);
-      if (!proseBursts.has(key) && proseBursts.size >= MAX_PROSE_BURST_KEYS) {
-        const oldest = proseBursts.keys().next().value;
-        if (oldest !== undefined) proseBursts.delete(oldest);
+      const keys = [`${peerIp}\0${authKey}`, `${peerIp}\0_ip`];
+      let ok = true;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i]!;
+        const limit = i === 0 ? 2 : 4;
+        const prev = proseBursts.get(key) ?? [];
+        const recent = prev.filter((t) => now - t <= 20_000);
+        recent.push(now);
+        if (!proseBursts.has(key) && proseBursts.size >= MAX_PROSE_BURST_KEYS) {
+          const oldest = proseBursts.keys().next().value;
+          if (oldest !== undefined) proseBursts.delete(oldest);
+        }
+        proseBursts.set(key, recent);
+        if (recent.length >= limit) ok = false;
       }
-      proseBursts.set(key, recent);
-      // Allow a single benign prose/code snippet locally; 2+ within 20s escalate to Lookout Edge.
-      return recent.length < 2;
+      // Allow a single benign prose/code snippet locally; 2+ per session or 4+ per IP within 20s escalate.
+      return ok;
     },
   };
 }
