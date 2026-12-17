@@ -43,16 +43,16 @@ const prefixedHighEntropyRe = /^[a-z][a-z0-9]{1,15}_([a-z0-9_-]{10,64})$/i;
 const dateSegmentRe = /^\d{4}-\d{2}-\d{2}$/;
 const calendarYearRe = /^(?:199\d|20\d{2})$/;
 const mediaContainerSegRe =
-  /^(?:objects?|files?|uploads?|downloads?|media|avatars?|attachments?|blobs?|storage|images?|audio|video|speech|voice|recordings?|tracks?|assets?|static|chunks?)$/i;
+  /^(?:objects?|files?|uploads?|downloads?|media|attachments?|blobs?|storage|audio|video|speech|voice|recordings?|tracks?|assets?|static|chunks?|(?:[a-z0-9-]+-)?(?:avatars?|photos?|pictures?|portraits?|images?|icons?|banners?|logos?|covers?|thumbs?|thumbnails?))$/i;
 const templateFileExtRe =
-  /\.(png|jpe?g|webp|gif|svg|ico|avif|heic|pdf|docx?|xlsx?|pptx?|csv|txt|mp4|webm|mov|mp3|m4a|wav|ogg|aac|flac|zip)$/i;
+  /\.(png|jpe?g|jfif|pjpeg|pjp|webp|gif|svg|ico|avif|heic|heif|bmp|tiff?|apng|woff2?|ttf|otf|eot|pdf|docx?|xlsx?|pptx?|csv|txt|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|ogv|oga|opus|aac|flac|zip)$/i;
 const dynamicArtifactExtRe =
-  /\.(json|xml|txt|csv|pdf|png|jpe?g|webp|gif|svg|ico|avif|heic|docx?|xlsx?|pptx?|mp4|webm|mov|mp3|m4a|wav|ogg|aac|flac|zip)$/i;
+  /\.(json|xml|txt|md|csv|pdf|png|jpe?g|jfif|pjpeg|pjp|webp|gif|svg|ico|avif|heic|heif|bmp|tiff?|apng|woff2?|ttf|otf|eot|docx?|xlsx?|pptx?|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|ogv|oga|opus|aac|flac|zip)$/i;
 const embeddedHexHashRe = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?:[^0-9a-f]|$)/i;
 
 // Paths that must always reach Lookout Edge and never match a local template lease.
 const nonLeaseablePathRe =
-  /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.github(?:\/|$)|\.gitlab(?:-ci\.ya?ml$|\/|$)|\.circleci(?:\/|$)|\.travis\.ya?ml$|\.svn(?:\/|$)|\.hg(?:\/|$)|\.vscode(?:\/|$)|\.idea(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|\.kube(?:\/|$)|\.npmrc$|\.ds_store$|\.(?:bash|zsh|sh|ash|mysql|psql)_history$|\.(?:credentials|ftpconfig|remote-sync\.json|gem\/credentials|configuration\.php)$|(?:sftp|ssh)-config\.json$|(?:(?:app|config)\/)?parameters\.ya?ml(?:\.dist)?$|(?:config\/)?master\.key$|(?:config\/)?credentials\.ya?ml\.enc$|user_secrets\.ya?ml$|config\.env$|env\.json$|composer\.(?:json|lock)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|[a-z0-9_-]+\.(?:config|conf)(?:\.(?:prod|production|dev|development|staging|stage|local|base|common|server|client|ssr|test|e2e|unit|ci))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|(?:grunt|gulp)file(?:\.(?:babel|prod|production|dev|development|local))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|gatsby-config(?:\.(?:prod|production|dev|development|staging|stage|local|base|common|server|client|ssr))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|knexfile(?:\.(?:prod|production|dev|development|staging|stage|local))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|ormconfig(?:\.(?:prod|production|dev|development|staging|stage|local))?\.(?:c?m?[jt]s|json)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|wp-config\.php|(?:get)?phpinfo\.php|web\.config$|server-status|actuator(?:\/|$)|_profiler(?:\/|$)|__debug__(?:\/|$)|graphql(?:\/|$)|mcp(?:\/|$)|admin(?:\/|$)|debug(?:\/|$)|internal(?:\/|$)|exports?(?:\/|$|\.[a-z0-9]+$)|webhooks?(?:\/|$)|openapi\.(?:json|ya?ml)|swagger(?:\.json|-ui)|api-docs(?:\/|$))|\.(?:map|php[3457]?|phtml|sql(?:\.(?:gz|bz2|xz))?|bak|jsp|aspx?)$/i;
+  /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.github(?:\/|$)|\.gitlab(?:-ci\.ya?ml$|\/|$)|\.circleci(?:\/|$)|\.travis\.ya?ml$|\.svn(?:\/|$)|\.hg(?:\/|$)|\.vscode(?:\/|$)|\.idea(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|\.kube(?:\/|$)|\.npmrc$|\.ds_store$|\.(?:bash|zsh|sh|ash|mysql|psql)_history$|\.(?:credentials|ftpconfig|remote-sync\.json|gem\/credentials|configuration\.php)$|(?:sftp|ssh)-config\.json$|(?:(?:app|config)\/)?parameters\.ya?ml(?:\.dist)?$|(?:config\/)?master\.key$|(?:config\/)?credentials\.ya?ml\.enc$|user_secrets\.ya?ml$|config\.env$|env\.json$|composer\.(?:json|lock)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|[a-z0-9_-]+\.(?:config|conf)(?:\.(?:prod|production|dev|development|staging|stage|local|base|common|server|client|ssr|test|e2e|unit|ci))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|(?:grunt|gulp)file(?:\.(?:babel|prod|production|dev|development|local))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|gatsby-config(?:\.(?:prod|production|dev|development|staging|stage|local|base|common|server|client|ssr))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|knexfile(?:\.(?:prod|production|dev|development|staging|stage|local))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|ormconfig(?:\.(?:prod|production|dev|development|staging|stage|local))?\.(?:c?m?[jt]s|json)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|wp-config\.php|wp-plain\.php$|(?:get)?phpinfo\.php|web\.config$|server-status|actuator(?:\/|$)|_profiler(?:\/|$)|_ignition(?:\/|$)|(?:storage\/)?logs\/laravel\.log$|__debug__(?:\/|$)|alfa_data(?:\/|$)|alfacgiapi(?:\/|$)|graphql(?:\/|$)|mcp(?:\/|$)|admin(?:\/|$)|debug(?:\/|$)|internal(?:\/|$)|exports?(?:\/|$|\.[a-z0-9]+$)|webhooks?(?:\/|$)|openapi\.(?:json|ya?ml)|swagger(?:\.json|-ui)|api-docs(?:\/|$))|^\/(?:(?:bun\.lockb?|go\.sum|gemfile\.lock|pipfile\.lock|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|poetry\.lock|cargo\.lock)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|node_modules(?:\/|$))|\.(?:map|php[3457]?|phtml|php\.suspected|sql(?:\.(?:gz|bz2|xz))?|bak|jsp|aspx?)$/i;
 
 const boundaryIdValues = new Set([
   "0",
@@ -999,6 +999,7 @@ export interface LocalGateState {
     now?: number,
   ): void;
   knownPolicyVersion(): number;
+  templateCount(): number;
   storeClientLease(
     peerIp: string,
     authKey: string,
@@ -1077,7 +1078,7 @@ export interface LocalGateState {
 }
 
 const MAX_CLIENT_LEASES = 2_048;
-const MAX_TEMPLATES = 1_024;
+const MAX_TEMPLATES = 2_048;
 const MAX_SESSIONS = 1_024;
 const MAX_SESSION_IDS = 128;
 const MAX_IP_ID_OWNERS = 2_048;
@@ -1209,6 +1210,10 @@ export function createLocalGateState(): LocalGateState {
 
     hasTemplates(): boolean {
       return templates.size > 0;
+    },
+
+    templateCount(): number {
+      return templates.size;
     },
 
     exportTemplates(now = Date.now()): readonly TemplatePolicyDirective[] {
@@ -1354,7 +1359,9 @@ export function createLocalGateState(): LocalGateState {
         prev.checkIds !== policy.checkIds ||
         prev.extractIds !== policy.extractIds ||
         Boolean(prev.reportOn4xx) !== Boolean(policy.reportOn4xx);
-      if (!prev && templates.size >= MAX_TEMPLATES) {
+      if (prev) {
+        templates.delete(key);
+      } else if (templates.size >= MAX_TEMPLATES) {
         const oldest = templates.keys().next().value;
         if (oldest !== undefined) templates.delete(oldest);
       }
@@ -1379,6 +1386,8 @@ export function createLocalGateState(): LocalGateState {
           templates.delete(key);
           continue;
         }
+        templates.delete(key);
+        templates.set(key, rec);
         return rec.policy;
       }
       if (m === "GET" || m === "HEAD") {

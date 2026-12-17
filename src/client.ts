@@ -192,6 +192,10 @@ const EDGE_CACHE_WRITE_THROTTLE_MS = 15_000;
 const EDGE_CACHE_NAME = "lookout:policy:v1";
 const BOOTSTRAP_RETRY_MS = 30_000;
 const TELEMETRY_FLUSH_ALLOWS = 500;
+const NO_TPL_HEAL_THRESHOLD = 12;
+const NO_TPL_HEAL_COOLDOWN_MS = 30_000;
+const NO_TPL_FULL_RESYNC_COOLDOWN_MS = 300_000;
+const MAX_CACHED_EDGE_TEMPLATES = 2_048;
 const ALERT_DEDUPE_TTL_MS = 900_000;
 const MAX_ALERT_DEDUPE = 512;
 const DEFAULT_STRIP_HEADERS = ["x-lookout-assessor-token", "x-edge-assessor-token"] as const;
@@ -431,6 +435,9 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   let lastOrigin: string | undefined;
   let lastEdgeHydrateMissAt = 0;
   let lastEdgeWriteAt = 0;
+  let noTplMisses = 0;
+  let lastNoTplHealAt = 0;
+  let lastFullResyncAt = 0;
   const syncJitterMs = Math.floor(Math.random() * SYNC_JITTER_MS);
   const edgeReadJitterMs = Math.floor(Math.random() * EDGE_CACHE_JITTER_MS);
 
@@ -502,6 +509,91 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       lastEdgeHydrateMissAt = 0;
     } catch {
       // Edge cache writes are best-effort and never impact customer traffic.
+    }
+  }
+
+  async function mergeAndWriteEdgePolicyCache(
+    origin: string,
+    snapshot: CachedEdgePolicy,
+    now: number,
+    authoritativeHotIps = false,
+  ): Promise<void> {
+    try {
+      const existing = await readEdgePolicyCache(origin);
+      const existingValid =
+        existing !== undefined &&
+        now - existing.fetchedAt < Math.max(1, existing.ttlSec || EDGE_CACHE_QUIET_TTL_SEC) * 1_000;
+      const mergedTemplatesMap = new Map<string, TemplatePolicyDirective>();
+      if (existingValid && existing.templates) {
+        for (const tpl of existing.templates) {
+          if (!tpl.method || !tpl.template) continue;
+          const k = `${tpl.method.toUpperCase()} ${(tpl.host ?? "").toLowerCase()}${tpl.template}`;
+          mergedTemplatesMap.set(k, tpl);
+        }
+      }
+      if (snapshot.templates) {
+        for (const tpl of snapshot.templates) {
+          if (!tpl.method || !tpl.template) continue;
+          const k = `${tpl.method.toUpperCase()} ${(tpl.host ?? "").toLowerCase()}${tpl.template}`;
+          if (mergedTemplatesMap.has(k)) mergedTemplatesMap.delete(k);
+          mergedTemplatesMap.set(k, tpl);
+        }
+      }
+      let mergedTemplates = [...mergedTemplatesMap.values()];
+      if (mergedTemplates.length > MAX_CACHED_EDGE_TEMPLATES) {
+        mergedTemplates = mergedTemplates.slice(-MAX_CACHED_EDGE_TEMPLATES);
+      }
+
+      const mergedTrustedUas = new Set<string>();
+      if (existingValid && existing.trustedUaHashes) {
+        for (const h of existing.trustedUaHashes) {
+          if (h && mergedTrustedUas.size < 256) mergedTrustedUas.add(h);
+        }
+      }
+      if (snapshot.trustedUaHashes) {
+        for (const h of snapshot.trustedUaHashes) {
+          if (h && mergedTrustedUas.size < 256) mergedTrustedUas.add(h);
+        }
+      }
+
+      let mergedHotIps: readonly string[] | undefined;
+      if (authoritativeHotIps) {
+        mergedHotIps = snapshot.hotIpHashes ?? [];
+      } else {
+        const hotSet = new Set<string>(existingValid ? (existing.hotIpHashes ?? []) : []);
+        for (const h of snapshot.hotIpHashes ?? []) hotSet.add(h);
+        mergedHotIps = [...hotSet].slice(-512);
+      }
+
+      const mergedVersion = Math.max(
+        existingValid ? existing.policyVersion : 0,
+        snapshot.policyVersion,
+      );
+
+      if (existingValid && (existing.templates?.length || existing.trustedUaHashes?.length)) {
+        gate.applySync(
+          mergedVersion,
+          undefined,
+          existing.templates,
+          existing.trustedUaHashes,
+          now,
+        );
+      }
+
+      await writeEdgePolicyCache(origin, {
+        v: 1,
+        fetchedAt: now,
+        ttlSec:
+          mergedHotIps && mergedHotIps.length > 0
+            ? EDGE_CACHE_HOT_TTL_SEC
+            : snapshot.ttlSec || EDGE_CACHE_QUIET_TTL_SEC,
+        policyVersion: mergedVersion,
+        hotIpHashes: mergedHotIps,
+        templates: mergedTemplates,
+        trustedUaHashes: [...mergedTrustedUas],
+      });
+    } catch {
+      // Edge cache merges are best-effort and never impact customer traffic.
     }
   }
 
@@ -847,6 +939,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     waitUntil?: (promise: Promise<unknown>) => void,
     forceBootstrap = false,
     requestOrigin?: string,
+    forceFullRemote = false,
   ): void {
     if (requestOrigin) lastOrigin = requestOrigin;
     const effectiveOrigin = requestOrigin ?? lastOrigin;
@@ -869,6 +962,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       syncInFlight ||
       circuitOpenUntil > now ||
       (!forceBootstrap &&
+        !forceFullRemote &&
         !needsTelemetryFlush &&
         (pendingLocalAllows <= 0 || now - lastSyncAt < intervalMs))
     ) {
@@ -883,6 +977,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           useEdgeCache &&
           effectiveOrigin &&
           !needsTelemetryFlush &&
+          !forceFullRemote &&
           (!forceBootstrap || hasCompletedSync)
         ) {
           const cached = await readEdgePolicyCache(effectiveOrigin);
@@ -894,10 +989,11 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         const batchAllows = pendingLocalAllows;
         pendingLocalAllows = 0;
         lastRemoteSyncAt = Date.now();
+        if (forceFullRemote) lastFullResyncAt = lastRemoteSyncAt;
         const reqBody: SyncWireRequest = {
           v: 1,
           localAllows: batchAllows,
-          knownPolicyVersion: gate.knownPolicyVersion(),
+          knownPolicyVersion: forceFullRemote ? 0 : gate.knownPolicyVersion(),
         };
         const res = await fetchWithTimeout(
           fetchImpl,
@@ -919,6 +1015,9 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           if (data && data.v === 1 && typeof data.policyVersion === "number") {
             const appliedAt = Date.now();
             hasCompletedSync = true;
+            if (data.templates && data.templates.length > 0) {
+              noTplMisses = 0;
+            }
             gate.applySync(
               data.policyVersion,
               data.hotIpHashes,
@@ -932,15 +1031,20 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
                 hotHashes.length > 0 ? EDGE_CACHE_HOT_TTL_SEC : EDGE_CACHE_QUIET_TTL_SEC;
               const templates = data.templates ?? gate.exportTemplates(appliedAt);
               const trustedUas = data.trustedUaHashes ?? gate.exportTrustedUaHashes();
-              await writeEdgePolicyCache(effectiveOrigin, {
-                v: 1,
-                fetchedAt: appliedAt,
-                ttlSec,
-                policyVersion: data.policyVersion,
-                hotIpHashes: hotHashes,
-                templates,
-                trustedUaHashes: trustedUas,
-              });
+              await mergeAndWriteEdgePolicyCache(
+                effectiveOrigin,
+                {
+                  v: 1,
+                  fetchedAt: appliedAt,
+                  ttlSec,
+                  policyVersion: data.policyVersion,
+                  hotIpHashes: hotHashes,
+                  templates,
+                  trustedUaHashes: trustedUas,
+                },
+                appliedAt,
+                true,
+              );
             }
           }
         }
@@ -1488,17 +1592,53 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         lastEdgeWriteAt = postNow;
         const hotHashes = gate.exportSyncedHotIpHashes();
         scheduleTask(
-          writeEdgePolicyCache(requestOrigin, {
-            v: 1,
-            fetchedAt: postNow,
-            ttlSec: hotHashes.length > 0 ? EDGE_CACHE_HOT_TTL_SEC : EDGE_CACHE_QUIET_TTL_SEC,
-            policyVersion: gate.knownPolicyVersion() || 1,
-            hotIpHashes: hotHashes,
-            templates: gate.exportTemplates(postNow),
-            trustedUaHashes: gate.exportTrustedUaHashes(),
-          }),
+          mergeAndWriteEdgePolicyCache(
+            requestOrigin,
+            {
+              v: 1,
+              fetchedAt: postNow,
+              ttlSec: hotHashes.length > 0 ? EDGE_CACHE_HOT_TTL_SEC : EDGE_CACHE_QUIET_TTL_SEC,
+              policyVersion: gate.knownPolicyVersion() || 1,
+              hotIpHashes: hotHashes,
+              templates: gate.exportTemplates(postNow),
+              trustedUaHashes: gate.exportTrustedUaHashes(),
+            },
+            postNow,
+            false,
+          ),
           meta.waitUntil,
         );
+      }
+      if (localMissReason === "no_tpl") {
+        noTplMisses += 1;
+        if (
+          hasCompletedSync &&
+          noTplMisses >= NO_TPL_HEAL_THRESHOLD &&
+          postNow - lastNoTplHealAt >= NO_TPL_HEAL_COOLDOWN_MS
+        ) {
+          lastNoTplHealAt = postNow;
+          noTplMisses = 0;
+          const healOrigin = requestOrigin ?? lastOrigin;
+          if (healOrigin && getEdgeCacheStorage()) {
+            const beforeCount = gate.templateCount();
+            scheduleTask(
+              (async () => {
+                const cached = await readEdgePolicyCache(healOrigin);
+                const healNow = Date.now();
+                tryApplyEdgePolicy(cached, healNow);
+                if (
+                  gate.templateCount() <= beforeCount &&
+                  healNow - lastFullResyncAt >= NO_TPL_FULL_RESYNC_COOLDOWN_MS
+                ) {
+                  maybeScheduleSync(healNow, undefined, false, healOrigin, true);
+                }
+              })().catch(() => {}),
+              meta.waitUntil,
+            );
+          } else if (postNow - lastFullResyncAt >= NO_TPL_FULL_RESYNC_COOLDOWN_MS) {
+            maybeScheduleSync(postNow, meta.waitUntil, false, healOrigin, true);
+          }
+        }
       }
     }
 
