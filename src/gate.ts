@@ -543,6 +543,9 @@ function isSameSiteHostname(a: string, b: string): boolean {
   );
 }
 
+const localAppOriginSchemeRe =
+  /^(?:chrome-extension|moz-extension|safari-web-extension|capacitor|ionic):\/\//i;
+
 export function screenHeadersAndQuery(
   request: Request,
   rawUrl: string,
@@ -564,15 +567,25 @@ export function screenHeadersAndQuery(
     return false;
   }
   const isRead = request.method === "GET" || request.method === "HEAD";
+  const hasCookie = Boolean(request.headers.get("cookie")?.trim());
+  const hasExplicitHeaderAuth = Boolean(
+    request.headers.get("authorization")?.trim() || request.headers.get("x-api-key")?.trim(),
+  );
+  const csrfSafeNonSiteOrigin = !hasCookie || hasExplicitHeaderAuth;
   const referer = request.headers.get("referer");
   if (referer) {
     if (suspiciousOriginOrRefererRe.test(referer)) return false;
     if (!isRead) {
-      try {
-        const refHost = new URL(referer).hostname.toLowerCase();
-        if (refHost && reqHost && !isSameSiteHostname(refHost, reqHost)) return false;
-      } catch {
-        return false;
+      const trimmedRef = referer.trim();
+      const isAllowedNonSiteRef =
+        csrfSafeNonSiteOrigin && localAppOriginSchemeRe.test(trimmedRef);
+      if (!isAllowedNonSiteRef) {
+        try {
+          const refHost = new URL(trimmedRef).hostname.toLowerCase();
+          if (refHost && reqHost && !isSameSiteHostname(refHost, reqHost)) return false;
+        } catch {
+          return false;
+        }
       }
     }
   }
@@ -580,11 +593,17 @@ export function screenHeadersAndQuery(
   if (origin) {
     if (suspiciousOriginOrRefererRe.test(origin)) return false;
     if (!isRead) {
-      try {
-        const origHost = new URL(origin).hostname.toLowerCase();
-        if (origHost && reqHost && !isSameSiteHostname(origHost, reqHost)) return false;
-      } catch {
-        return false;
+      const trimmedOrigin = origin.trim();
+      const isAllowedNonSiteOrigin =
+        csrfSafeNonSiteOrigin &&
+        (trimmedOrigin === "null" || localAppOriginSchemeRe.test(trimmedOrigin));
+      if (!isAllowedNonSiteOrigin) {
+        try {
+          const origHost = new URL(trimmedOrigin).hostname.toLowerCase();
+          if (origHost && reqHost && !isSameSiteHostname(origHost, reqHost)) return false;
+        } catch {
+          return false;
+        }
       }
     }
   }
@@ -606,10 +625,10 @@ export function screenHeadersAndQuery(
       let count = 0;
       for (const [k, v] of params.entries()) {
         count += 1;
-        if (count > 12) return false;
+        if (count > 24) return false;
         const lowerKey = k.toLowerCase();
         if (sensitiveQueryNames.has(lowerKey)) return false;
-        if (v.length > 512) return false;
+        if (v.length > 2_048) return false;
         if (matchesInjectionScreen(v)) return false;
         if (ssrfUrlKeyRe.test(k)) {
           const urlMatch = externalUrlValueRe.exec(v.trim());

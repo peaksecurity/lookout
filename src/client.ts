@@ -306,18 +306,27 @@ function extractMultipartSafeText(prefix: string): string | undefined {
   return parts.length > 0 ? parts.join("\n") : undefined;
 }
 
-function isInspectableContentType(request: Request): boolean {
+function isInspectableContentType(request: Request, maxInspectBodyBytes: number): boolean {
   if (request.method === "GET" || request.method === "HEAD" || request.body === null) {
     return false;
   }
-  const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
-  return (
+  const contentType = (request.headers.get("content-type") ?? "").trim().toLowerCase();
+  if (
     contentType.includes("json") ||
     contentType.includes("x-www-form-urlencoded") ||
     contentType.includes("graphql") ||
     contentType.includes("xml") ||
     contentType.includes("text/plain")
-  );
+  ) {
+    return true;
+  }
+  if (contentType === "") {
+    const rawLen = request.headers.get("content-length");
+    if (rawLen === null) return true;
+    const declaredLen = Number(rawLen);
+    return Number.isFinite(declaredLen) && declaredLen >= 0 && declaredLen <= maxInspectBodyBytes;
+  }
+  return false;
 }
 
 function buildIpLeaseKey(
@@ -1170,7 +1179,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           return rawBody;
         }
       }
-      if (inspectBodiesEnabled && isInspectableContentType(request)) {
+      if (inspectBodiesEnabled && isInspectableContentType(request, maxInspectBodyBytes)) {
         try {
           const rawLen = request.headers.get("content-length");
           const declaredLen = rawLen !== null ? Number(rawLen) : Number.NaN;
