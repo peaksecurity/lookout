@@ -1744,16 +1744,21 @@ export function createLocalGateState(): LocalGateState {
                 strippedNonces += 1;
                 continue;
               }
-              if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-                entries.push(`${k}=${String(v).slice(0, 64)}`);
+              if (typeof v === "string") {
+                entries.push(`${k}=${v.length > 64 ? sha256Hex(v, 12) : v}`);
+              } else if (typeof v === "number" || typeof v === "boolean") {
+                entries.push(`${k}=${String(v)}`);
               } else if (v !== null && v !== undefined) {
                 try {
-                  entries.push(`${k}=${JSON.stringify(v).slice(0, 128)}`);
+                  const serialized = JSON.stringify(v);
+                  entries.push(
+                    `${k}=${serialized.length > 128 ? sha256Hex(serialized, 12) : serialized}`,
+                  );
                 } catch {
                   // ignore
                 }
               }
-              if (entries.length >= 8) break;
+              if (entries.length >= 24) break;
             }
             if (entries.length > 0) {
               entries.sort();
