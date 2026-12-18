@@ -1079,7 +1079,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     }
     if (
       isCorsPreflightRequest(request, trustProxy) ||
-      isStaticMediaRequest(request) ||
+      isStaticMediaRequest(request, trustProxy) ||
       matchesSkipPath(request.url) ||
       pathnameFromUrl(request.url).startsWith("/__lk_policy_v1/")
     ) {

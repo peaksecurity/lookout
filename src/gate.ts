@@ -771,7 +771,7 @@ export function screenAndExtractBody(
   }
 
   if (options?.truncated) {
-    if (!options.isAuthenticated || truncatedBodyTamperRe.test(rawBody)) {
+    if (!options.isAuthenticated || !ct || truncatedBodyTamperRe.test(rawBody)) {
       return { clean: false, bodyIds: [], hasBoundaryId: false };
     }
     if (matchesInjectionScreen(rawBody)) {

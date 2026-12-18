@@ -11,8 +11,8 @@ export const CONTINUITY_COOKIE = "_pk_bt";
 const staticMediaRe =
   /\.(?:css|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot|avif|mp4|webm|mp3|m4a|ogg|wav|mov|m4v|wasm|webmanifest|lottie)$/i;
 
-const nonStaticPrefixRe =
-  /^\/(?:api|v[0-9]+|graphql|rest|rpc|mcp|auth|admin|account|profile|settings|users?|exports?|webhooks?)(?:\/|$)/i;
+const nonStaticPathRe =
+  /(?:^|\/)(?:api|v[0-9]+|graphql|rest|rpc|mcp|auth|oauth2?|login|signin|sign-in|logout|signout|signup|sign-up|register|sso|me|account|profile|settings|session|token|billing|admin|users?|exports?|webhooks?|internal|debug|__debug__|pprof|diagnostics|metrics|wp-(?:includes|admin)\/(?:js|css|blocks)|media\/system\/(?:js|css))(?:\/|$)|^\/(?:storage\/v[0-9]+|functions\/v[0-9]+|_serverFn|_next\/data|_actions)(?:\/|$)|(?:^|\/)\./i;
 
 /**
  * Headers that always disqualify local fast-path leasing or CORS preflight
@@ -33,7 +33,24 @@ const leaseDisqualifyingHeaders = [
 
 const proxyToleratedLeaseHeaders = new Set(["x-forwarded-host", "x-host"]);
 
-const suspiciousPreflightPathRe = /\.\.|%2e|%00|\\/i;
+const suspiciousRawPathRe = /\\|;|\0|\/{2,}|\.\.|%(?:00|2e|2f|3b|5c|25)/i;
+const suspiciousDecodedPathRe = /\\|;|\/{2,}|\.\.|[\u0000-\u001f\u007f]/;
+
+function rawPathnameFromUrl(rawUrl: string): string {
+  const match = /^https?:\/\/[^/?#]+([^?#]*)/i.exec(rawUrl);
+  return match?.[1] || "/";
+}
+
+function hasSuspiciousRawPath(rawUrl: string): boolean {
+  const raw = rawPathnameFromUrl(rawUrl);
+  if (suspiciousRawPathRe.test(raw)) return true;
+  try {
+    const decoded = decodeURIComponent(raw);
+    return suspiciousDecodedPathRe.test(decoded);
+  } catch {
+    return true;
+  }
+}
 
 /**
  * Allowlist of non-credential structural headers forwarded to Lookout Edge.
@@ -361,20 +378,33 @@ export function isCorsPreflightRequest(
     return false;
   }
   if (hasLeaseDisqualifyingHeaders(request.headers, trustProxy)) return false;
+  if (hasSuspiciousRawPath(request.url)) return false;
   try {
-    const url = new URL(request.url);
-    return !suspiciousPreflightPathRe.test(url.pathname);
+    new URL(request.url);
+    return true;
   } catch {
     return false;
   }
 }
 
-export function isStaticMediaRequest(request: Request): boolean {
+export function isStaticMediaRequest(
+  request: Request,
+  trustProxy = false,
+): boolean {
   if (request.method !== "GET" && request.method !== "HEAD") return false;
+  if (
+    hasLeaseDisqualifyingHeaders(request.headers, trustProxy) ||
+    request.headers.has("authorization") ||
+    request.headers.has("x-file-name") ||
+    request.headers.has("x-filename")
+  ) {
+    return false;
+  }
+  if (hasSuspiciousRawPath(request.url)) return false;
   try {
     const url = new URL(request.url);
     if (url.search) return false;
-    if (nonStaticPrefixRe.test(url.pathname)) return false;
+    if (nonStaticPathRe.test(url.pathname)) return false;
     return staticMediaRe.test(url.pathname);
   } catch {
     return false;
