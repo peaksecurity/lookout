@@ -112,16 +112,21 @@ const bodyIdKeyRe =
   /^(?:id|uuid|tenant|org|account|user|owner|project|order|invoice|workspace|thread|ticket|document|file|record|target|customer|member|team|profile|billing|payment|subscription|export|webhook|report|key|token)(?:_?id|_?uuid)?$/i;
 const strictNumericIdKeyRe = /^(?:id|[a-z0-9_]*_id|[a-z0-9]+Id)$/i;
 
+const sensitiveSegmentPathRe =
+  /(?:^|\/)(?:me|account|profile|settings|session|token|auth|oauth2?|login|signin|billing|admin|users?)(?:\/|$)/i;
+const nextSegmentPrefetchPathRe =
+  /\/__next\.[a-zA-Z0-9_@$!-]{1,128}(?:\.[a-zA-Z0-9_@$!-]{1,128}){0,24}\.txt$/;
+
 const suspiciousOriginOrRefererRe =
-  /(?:169\.254\.|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|metadata\.google|metadata\.goog|example\.(?:com|org|net)|\.invalid(?:[:/]|$))/i;
+  /(?:169\.254\.|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|0x7f000001|0x7f\.0\.0\.1|2130706433|0177\.0\.0\.1|017700000001|::ffff:(?:127(?:\.\d{1,3}){3}|7f00:0?1)|metadata\.google|metadata\.goog|example\.(?:com|org|net)|\.invalid(?:[:/]|$))/i;
 
 const ssrfUrlKeyRe =
   /(?:^|_)(?:url|uri|href|src|target|endpoint|callback|redirect|webhook|fetch|proxy|host|dest|destination)(?:$|_)|(?:Url|Uri|Href|Src|Target|Endpoint|Callback|Redirect|Webhook|Fetch|Proxy|Host)$/;
 
-const externalUrlValueRe = /^https?:\/\/([^/?#:]+)/i;
+const externalUrlValueRe = /^https?:\/\/(\[[0-9a-f:.]+\]|[^/?#:]+)/i;
 
 const injectionScreenRe =
-  /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|mouseenter|focus|focusin|focusout|click|auxclick|toggle|pointerenter|animationstart|beforeinput|input|change|submit|cut|copy|paste)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__globals__|__init__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/|\()+?(?:all(?:\s|\/\*[^*]{0,32}\*\/|\()+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|sleep\s+\d+|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|sleep\s+\d+|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
+  /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|mouseenter|focus|focusin|focusout|click|auxclick|toggle|pointerenter|animationstart|beforeinput|input|change|submit|cut|copy|paste)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__globals__|__init__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|0xa9fea9fe|2852039166|0x7f000001|0x7f\.0\.0\.1|2130706433|0177\.0\.0\.1|017700000001|::ffff:(?:127(?:\.\d{1,3}){3}|7f00:0?1)|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/|\()+?(?:all(?:\s|\/\*[^*]{0,32}\*\/|\()+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|sleep\s+\d+|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|sleep\s+\d+|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
 
 const hardNonProseRe =
   /(?:169\.254\.|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|<!entity\b|<!doctype\b[^>]*\[|__proto__|rO0AB[A-Za-z0-9+/=_-]{8,}|phar:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|expect:\/\/)/i;
@@ -304,7 +309,11 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
   }
 
   const normalized = decoded.length > 1 ? decoded.replace(/\/+$/, "") : decoded;
-  if (nonLeaseablePathRe.test(normalized)) {
+  if (
+    nonLeaseablePathRe.test(normalized) ||
+    (sensitiveSegmentPathRe.test(normalized) &&
+      nextSegmentPrefetchPathRe.test(normalized))
+  ) {
     return {
       anomalous: true,
       host,
@@ -421,36 +430,6 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
   };
 }
 
-function hasMalformedJwtHeader(rawAuth: string | null): boolean {
-  if (!rawAuth) return false;
-  const trimmed = rawAuth.trim();
-  if (!/^bearer\s+/i.test(trimmed)) return false;
-  const token = trimmed.replace(/^bearer\s+/i, "").trim();
-  const parts = token.split(".");
-  if (parts.length !== 3) return false;
-  try {
-    const seg = parts[0]!.replace(/-/g, "+").replace(/_/g, "/");
-    const pad = seg.length % 4;
-    const padded = pad === 0 ? seg : seg + "=".repeat(4 - pad);
-    const parsed = JSON.parse(atob(padded)) as Record<string, unknown>;
-    const alg = typeof parsed.alg === "string" ? parsed.alg.toLowerCase() : "";
-    if (alg === "none" || alg === "") return true;
-    if (
-      typeof parsed.jku === "string" ||
-      typeof parsed.x5u === "string" ||
-      (typeof parsed.jwk === "object" && parsed.jwk !== null)
-    ) {
-      return true;
-    }
-    if (typeof parsed.kid === "string" && injectionScreenRe.test(parsed.kid)) {
-      return true;
-    }
-  } catch {
-    return false;
-  }
-  return false;
-}
-
 function matchesInjectionScreen(value: string): boolean {
   if (injectionScreenRe.test(value)) return true;
   if (value.includes("/*")) {
@@ -558,7 +537,6 @@ export function screenHeadersAndQuery(
   for (const h of uploadHeaders) {
     if (request.headers.has(h)) return false;
   }
-  if (hasMalformedJwtHeader(request.headers.get("authorization"))) return false;
 
   let reqHost = "";
   try {
@@ -944,6 +922,15 @@ export function screenAndExtractBody(
         injectionScreenRe.test(v)
       ) {
         return { clean: false, bodyIds: [], hasBoundaryId: false };
+      }
+      if (ssrfUrlKeyRe.test(k)) {
+        const urlMatch = externalUrlValueRe.exec(v.trim());
+        if (
+          urlMatch?.[1] &&
+          (!options?.requestHost || !isSameSiteHostname(urlMatch[1], options.requestHost))
+        ) {
+          return { clean: false, bodyIds: [], hasBoundaryId: false };
+        }
       }
     }
     return { clean: true, bodyIds: [], hasBoundaryId: false };

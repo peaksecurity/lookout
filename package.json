@@ -27,7 +27,7 @@
     "access": "public"
   },
   "bin": {
-    "lookout": "./dist/cli.js"
+    "lookout": "dist/cli.js"
   },
   "files": [
     "dist",
