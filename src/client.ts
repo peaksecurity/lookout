@@ -4,6 +4,7 @@ import {
   isCleanBrowserWithFetchMeta,
   isCleanPublicBrowserHeaders,
   isCleanPublicMediaHeaders,
+  isSharedSyntheticProxyIp,
   normalizeLocalPath,
   screenAndExtractBody,
   screenHeadersAndQuery,
@@ -621,6 +622,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     peerIp: string | undefined,
     now: number,
   ): Promise<void> {
+    if (isSharedSyntheticProxyIp(peerIp)) return;
     const ipHash = gate.addSyncedHotIp(peerIp);
     if (!ipHash) {
       await deleteEdgePolicyCache(origin);
@@ -861,7 +863,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   }
 
   function isPeerHot(peerIp: string | undefined, now: number): boolean {
-    if (!peerIp) return false;
+    if (!peerIp || isSharedSyntheticProxyIp(peerIp)) return false;
     if (gate.isSyncedHotIp(peerIp)) return true;
     const until = hotPeerIps.get(peerIp);
     if (until === undefined) return false;
@@ -877,7 +879,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     now: number,
     ttlMs = HOT_PEER_IP_TTL_MS,
   ): void {
-    if (!peerIp) return;
+    if (!peerIp || isSharedSyntheticProxyIp(peerIp)) return;
     gate.evictPeerIp(peerIp);
     const keys = peerLeaseKeys.get(peerIp);
     if (keys) {

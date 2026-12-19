@@ -52,7 +52,38 @@ const embeddedHexHashRe = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?:[^0-9a-f]|$)/i;
 
 // Paths that must always reach Lookout Edge and never match a local template lease.
 const nonLeaseablePathRe =
-  /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.github(?:\/|$)|\.gitlab(?:-ci\.ya?ml$|\/|$)|\.circleci(?:\/|$)|\.travis\.ya?ml$|\.svn(?:\/|$)|\.hg(?:\/|$)|\.vscode(?:\/|$)|\.idea(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.(?:pub|pem|ppk|key))?(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|\.kube(?:\/|$)|\.npmrc$|\.ds_store$|\.(?:bash|zsh|sh|ash|mysql|psql)_history$|\.(?:credentials|ftpconfig|remote-sync\.json|gem\/credentials|configuration\.php)$|(?:sftp|ssh)-config\.json$|(?:(?:app|config)\/)?parameters\.ya?ml(?:\.dist)?$|(?:master|server|private|priv|privkey|ssl|tls|cert|domain|ca|root[-_]?ca|root|jwt|signing|secret|client|host|localhost|nginx|apache|httpd|rsa|ecdsa|ed25519|key)(?:[-_.]?key)?\.key(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|(?:privkey|private|server|key|(?:private|priv|server|ssl|tls|cert|domain|ca|root|jwt|signing|secret|client|host|nginx|apache|httpd|rsa|ecdsa|ed25519)[-_.]?key)\.pem(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|(?:config\/)?credentials\.ya?ml\.enc$|user_secrets\.ya?ml$|config\.env$|env\.json$|composer\.(?:json|lock)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|[a-z0-9_-]+\.(?:config|conf)(?:\.(?:prod|production|dev|development|staging|stage|local|base|common|server|client|ssr|test|e2e|unit|ci))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|(?:grunt|gulp)file(?:\.(?:babel|prod|production|dev|development|local))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|gatsby-config(?:\.(?:prod|production|dev|development|staging|stage|local|base|common|server|client|ssr))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|knexfile(?:\.(?:prod|production|dev|development|staging|stage|local))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|ormconfig(?:\.(?:prod|production|dev|development|staging|stage|local))?\.(?:c?m?[jt]s|json)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|wp-config\.php|wp-plain\.php$|(?:get)?phpinfo\.php|web\.config$|server-status|actuator(?:\/|$)|_profiler(?:\/|$)|_ignition(?:\/|$)|(?:storage\/)?logs\/laravel\.log$|debug\.log(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist|gz|zip|txt|\d+)|~)?$|error_log(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist|gz|zip|txt|\d+)|~)?$|(?:php[-_]?)?errors?\.log(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist|gz|zip|txt|\d+)|~)?$|(?:npm|yarn|pnpm)[-_](?:debug|error)\.log(?:\.\d+)?$|wp-content\/(?:(?:[^/]+\/)*(?:wphb-logs|wc-logs|debug-logs?|error-logs?|logs)\/.+\.log(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist|gz|zip|txt|\d+)|~)?|tmp\/.+\.(?:sql(?:\.(?:gz|bz2|xz))?|log|bak|zip|tar\.gz|tgz)|uploads\/(?:[^/]+\/)*settings[-_]backup\.json|(?:updraft|ai1wm-backups|backups?-dup-(?:lite|pro)|backwpup-[^/]+)\/.+|(?:plugins|themes|mu-plugins)\/(?:[^/]+\/)+(?:readme|changelog|license)\.txt)$|__debug__(?:\/|$)|alfa_data(?:\/|$)|alfacgiapi(?:\/|$)|graphql(?:\/|$)|mcp(?:\/|$)|admin(?:\/|$)|debug(?:\/|$)|internal(?:\/|$)|exports?(?:\/|$|\.[a-z0-9]+$)|webhooks?(?:\/|$)|openapi\.(?:json|ya?ml)|swagger(?:\.json|-ui)|api-docs(?:\/|$))|^\/(?:(?:bun\.lockb?|go\.sum|gemfile\.lock|pipfile\.lock|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|poetry\.lock|cargo\.lock)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|node_modules(?:\/|$))|\.(?:map|php[3457]?|phtml|php\.suspected|sql(?:\.(?:gz|bz2|xz))?|bak|jsp|aspx?|(?:p12|pfx|pkcs12|jks|keystore|ppk|kdbx)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?)$/i;
+  /(?:^|\/)(?:\.env(?:\.|$)|\.git(?:\/|$)|\.github(?:\/|$)|\.gitlab(?:-ci\.ya?ml$|\/|$)|\.circleci(?:\/|$)|\.travis\.ya?ml$|\.svn(?:\/|$)|\.hg(?:\/|$)|\.vscode(?:\/|$)|\.idea(?:\/|$)|\.aws(?:\/|$)|\.ssh(?:\/|$)|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.(?:pub|pem|ppk|key))?(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|\.kube(?:\/|$)|\.npmrc$|\.ds_store$|\.(?:bash|zsh|sh|ash|mysql|psql)_history$|\.(?:credentials|ftpconfig|remote-sync\.json|gem\/credentials|configuration\.php)$|(?:sftp|ssh)-config\.json$|(?:(?:app|config)\/)?parameters\.ya?ml(?:\.dist)?$|(?:master|server|private|priv|privkey|ssl|tls|cert|domain|ca|root[-_]?ca|root|jwt|signing|secret|client|host|localhost|nginx|apache|httpd|rsa|ecdsa|ed25519|key)(?:[-_.]?key)?\.key(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|(?:privkey|private|server|key|(?:private|priv|server|ssl|tls|cert|domain|ca|root|jwt|signing|secret|client|host|nginx|apache|httpd|rsa|ecdsa|ed25519)[-_.]?key)\.pem(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|(?:config\/)?credentials\.ya?ml\.enc$|user_secrets\.ya?ml$|config\.env$|env\.json$|composer\.(?:json|lock)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|[a-z0-9_-]+\.(?:config|conf)(?:\.(?:prod|production|dev|development|staging|stage|local|base|common|server|client|ssr|test|e2e|unit|ci))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|(?:grunt|gulp)file(?:\.(?:babel|prod|production|dev|development|local))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|gatsby-config(?:\.(?:prod|production|dev|development|staging|stage|local|base|common|server|client|ssr))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|knexfile(?:\.(?:prod|production|dev|development|staging|stage|local))?\.c?m?[jt]s(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|ormconfig(?:\.(?:prod|production|dev|development|staging|stage|local))?\.(?:c?m?[jt]s|json)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|wp-config\.php|wp-plain\.php$|(?:get)?phpinfo\.php|web\.config$|server-status|actuator(?:\/|$)|_profiler(?:\/|$)|_ignition(?:\/|$)|(?:storage\/)?logs\/laravel\.log$|debug\.log(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist|gz|zip|txt|\d+)|~)?$|error_log(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist|gz|zip|txt|\d+)|~)?$|(?:php[-_]?)?errors?\.log(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist|gz|zip|txt|\d+)|~)?$|(?:npm|yarn|pnpm)[-_](?:debug|error)\.log(?:\.\d+)?$|wp-content\/(?:(?:[^/]+\/)*(?:wphb-logs|wc-logs|debug-logs?|error-logs?|logs)\/.+\.log(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist|gz|zip|txt|\d+)|~)?|tmp\/.+\.(?:sql(?:\.(?:gz|bz2|xz))?|log|bak|zip|tar\.gz|tgz)|uploads\/(?:[^/]+\/)*settings[-_]backup\.json|(?:updraft|ai1wm-backups|backups?-dup-(?:lite|pro)|backwpup-[^/]+)\/.+|(?:plugins|themes|mu-plugins)\/(?:[^/]+\/)+(?:readme|changelog|license)\.txt)$|__debug__(?:\/|$)|alfa_data(?:\/|$)|alfacgiapi(?:\/|$)|graphql(?:\/|$)|mcp(?:\/|$)|admin(?:\/|$)|debug(?:\/|$)|internal(?:\/|$)|exports?(?:\/|$|\.[a-z0-9]+$)|webhooks?(?:\/|$)|auth\/sign-in\/anonymous(?:\/|$)|openapi\.(?:json|ya?ml)|swagger(?:\.json|-ui)|api-docs(?:\/|$))|^\/(?:(?:bun\.lockb?|go\.sum|gemfile\.lock|pipfile\.lock|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|poetry\.lock|cargo\.lock)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?$|node_modules(?:\/|$))|\.(?:map|php[3457]?|phtml|phar|php\.suspected|sql(?:\.(?:gz|bz2|xz))?|bak|jsp|aspx?|(?:p12|pfx|pkcs12|jks|keystore|ppk|kdbx)(?:\.(?:bak|backup|old|orig|save|tmp|swp|dist)|~)?)$/i;
+
+// Cloudflare Worker-to-Worker subrequest synthetic peer IP (shared across all
+// unrelated end-user SSR subrequests in a colo; never aggregate IP-scoped hot
+// state, rate limits, error buckets, or cross-session ID ownership onto it).
+const CF_WORKER_SYNTHETIC_IPV6 = "2a06:98c0:3600:0:0:0:0:103";
+
+function canonicalizeIpv6ForSyntheticCheck(raw: string): string | undefined {
+  let s = raw.trim().toLowerCase();
+  if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+  const zoneIdx = s.indexOf("%");
+  if (zoneIdx >= 0) s = s.slice(0, zoneIdx);
+  if (!s.includes(":") || s.includes(".")) return undefined;
+  const halves = s.split("::");
+  if (halves.length > 2) return undefined;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return undefined;
+  const groups = [...left, ...new Array<string>(missing).fill("0"), ...right];
+  const out: string[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return undefined;
+    out.push(g.replace(/^0+/, "") || "0");
+  }
+  return out.join(":");
+}
+
+export function isSharedSyntheticProxyIp(ip: string | undefined): boolean {
+  if (!ip || !ip.includes(":")) return false;
+  return canonicalizeIpv6ForSyntheticCheck(ip) === CF_WORKER_SYNTHETIC_IPV6;
+}
 
 const boundaryIdValues = new Set([
   "0",
@@ -1155,7 +1186,7 @@ export function createLocalGateState(): LocalGateState {
     idLower: string,
     now: number,
   ): void {
-    if (authKey === "anon") return;
+    if (authKey === "anon" || isSharedSyntheticProxyIp(peerIp)) return;
     const key = `${peerIp}\0${idLower}`;
     let rec = ipIdOwners.get(key);
     if (rec && now - rec.updatedAt >= IP_ID_TTL_MS) {
@@ -1179,12 +1210,12 @@ export function createLocalGateState(): LocalGateState {
 
   return {
     isSyncedHotIp(peerIp: string | undefined): boolean {
-      if (!peerIp || syncedHotIpHashes.size === 0) return false;
+      if (!peerIp || isSharedSyntheticProxyIp(peerIp) || syncedHotIpHashes.size === 0) return false;
       return syncedHotIpHashes.has(sha256Hex(peerIp, 16));
     },
 
     addSyncedHotIp(peerIp: string | undefined): string | undefined {
-      if (!peerIp) return undefined;
+      if (!peerIp || isSharedSyntheticProxyIp(peerIp)) return undefined;
       const h = sha256Hex(peerIp, 16);
       if (!syncedHotIpHashes.has(h) && syncedHotIpHashes.size >= 512) {
         const oldest = syncedHotIpHashes.values().next().value;
@@ -1504,6 +1535,7 @@ export function createLocalGateState(): LocalGateState {
       const sk = sessionKeyFor(peerIp, authKey);
       const seenSet = sessionSeenIds.get(sk)?.ids;
       const curSub = stableJwtSubFromAuthKey(authKey);
+      const isSyntheticIp = isSharedSyntheticProxyIp(peerIp);
       let allSeenBySelf = true;
       let anyCrossSession = false;
       let anyDiffSub = false;
@@ -1516,7 +1548,9 @@ export function createLocalGateState(): LocalGateState {
         const seenBySelf = Boolean(seenSet?.has(idLower));
         if (!seenBySelf) allSeenBySelf = false;
 
-        const owner = ipIdOwners.get(`${peerIp}\0${idLower}`);
+        const owner = isSyntheticIp
+          ? undefined
+          : ipIdOwners.get(`${peerIp}\0${idLower}`);
         if (owner && now - owner.updatedAt < IP_ID_TTL_MS) {
           if (authKey === "anon" && owner.hasAuthed) {
             anyAuthStrip = true;
@@ -1615,6 +1649,8 @@ export function createLocalGateState(): LocalGateState {
       if (srec.count >= maxRpm) return false;
       srec.count += 1;
 
+      if (isSharedSyntheticProxyIp(peerIp)) return true;
+
       const ipLimit =
         maxRpm <= 30
           ? Math.max(maxRpm * 2, 40)
@@ -1648,6 +1684,15 @@ export function createLocalGateState(): LocalGateState {
     ): LocalErrorDecision {
       if (!peerIp || status < 400 || status >= 500) {
         return { markHot: false, reportToEdge: false, read401Count: 0 };
+      }
+      if (isSharedSyntheticProxyIp(peerIp)) {
+        const m = method.toUpperCase();
+        const isRead = m === "GET" || m === "HEAD";
+        return {
+          markHot: false,
+          reportToEdge: Boolean(reportOn4xx && !isRead),
+          read401Count: 0,
+        };
       }
       let bucket = localErrors.get(peerIp);
       if (!bucket) {
@@ -1782,7 +1827,9 @@ export function createLocalGateState(): LocalGateState {
       now: number,
     ): boolean {
       if (!peerIp || authKey === "anon") return false;
-      const keys = [`${peerIp}\0${authKey}`, `${peerIp}\0_ip`];
+      const keys = isSharedSyntheticProxyIp(peerIp)
+        ? [`${peerIp}\0${authKey}`]
+        : [`${peerIp}\0${authKey}`, `${peerIp}\0_ip`];
       let ok = true;
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i]!;
