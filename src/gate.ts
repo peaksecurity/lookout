@@ -50,6 +50,18 @@ const dynamicArtifactExtRe =
   /\.(json|xml|txt|md|csv|pdf|png|jpe?g|jfif|pjpeg|pjp|webp|gif|svg|ico|avif|heic|heif|bmp|tiff?|apng|woff2?|ttf|otf|eot|docx?|xlsx?|pptx?|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|ogv|oga|opus|aac|flac|zip)$/i;
 const dynamicWebAssetExtRe =
   /\.(html?|css|scss|sass|less|m?c?js|jsx|tsx?)$/i;
+const colonHexEntityIdRe =
+  /^[a-z][a-z0-9_-]{0,15}:(?:0x)?[0-9a-f]{8,}(?::(?:0x)?[0-9a-f]{8,})*$/i;
+const referralCodeParentSegRe =
+  /^(?:r|ref|referral|referrals|invite|invites|redeem)$/i;
+const shortAlnumCodeRe =
+  /^(?=[A-Z0-9]{5,12}$)(?=.*[A-Z])(?=.*\d)[A-Z0-9]+$/;
+const sensitiveDynamicLeafExtRe =
+  /\.(?:php[3457s]?|phtml|phar|asp|aspx|ashx|jsp|jspx|cgi|pl|env|sql|bak|bkp|backup|old|orig|save|tmp|swp|swo|dist|key|pem|p12|pfx|ppk|kdbx|jks|keystore|htpasswd|htaccess|config|conf|cfg|ini|ya?ml|toml|log|sh|bash|zsh|exe|dll|bat|ps1|map|sqlite3?|db|dump|tar|tgz|gz|bz2|xz|7z|rar|dat|plist)$/i;
+const safeDynamicLeafExtRe = /\.([a-z][a-z0-9]{1,9})$/i;
+const sensitiveLeafStemRe =
+  /^(?:local_settings|production|settings|config|secrets?)$/i;
+const userTitleLeafRe = /[\s:()[\]—–]|[^\x20-\x7e]/;
 const embeddedHexHashRe = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?:[^0-9a-f]|$)/i;
 
 // Paths that must always reach Lookout Edge and never match a local template lease.
@@ -403,6 +415,7 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
 
   const parts = normalized === "/" ? [""] : normalized.split("/");
   let inDynamicOrMedia = false;
+  let inMediaContainer = false;
   let hasDynamicId = false;
   let hasOpaqueParentId = false;
   let hasBoundaryId = false;
@@ -436,7 +449,15 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
       }
       return "{id}";
     }
-    if (dateSegmentRe.test(seg) || isOpaqueHighEntropySegment(seg)) {
+    if (
+      dateSegmentRe.test(seg) ||
+      isOpaqueHighEntropySegment(seg) ||
+      colonHexEntityIdRe.test(seg) ||
+      (idx >= 3 &&
+        referralCodeParentSegRe.test(parts[idx - 1] ?? "") &&
+        shortAlnumCodeRe.test(seg) &&
+        new Set(seg).size >= 3)
+    ) {
       inDynamicOrMedia = true;
       hasDynamicId = true;
       if (isOpaqueParentLocalSegment(seg)) hasOpaqueParentId = true;
@@ -467,10 +488,26 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
         if (webExt?.[1]) {
           return `{file}.${webExt[1].toLowerCase()}`;
         }
+        if (
+          inMediaContainer &&
+          !seg.startsWith(".") &&
+          !sensitiveDynamicLeafExtRe.test(seg)
+        ) {
+          const safeExt = safeDynamicLeafExtRe.exec(seg);
+          if (safeExt?.[1] && safeExt.index > 0) {
+            const stem = seg.slice(0, safeExt.index);
+            if (!sensitiveLeafStemRe.test(stem)) {
+              return `{file}.${safeExt[1].toLowerCase()}`;
+            }
+          } else if (userTitleLeafRe.test(seg)) {
+            return "{file}";
+          }
+        }
       }
     }
     if (mediaContainerSegRe.test(seg)) {
       inDynamicOrMedia = true;
+      inMediaContainer = true;
     }
     return seg;
   });

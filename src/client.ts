@@ -47,7 +47,7 @@ export interface LookoutConfig {
   readonly apiKey: string;
   /** Lookout Edge API base URL. Defaults to Peak's global edge endpoint. */
   readonly endpoint?: string | undefined;
-  /** Fail-open timeout for `/v1/evaluate` in milliseconds. Default: 100. */
+  /** Fail-open timeout for `/v1/evaluate` in milliseconds. Default: 500. */
   readonly timeoutMs?: number | undefined;
   /** Timeout for background `/v1/observe` calls in milliseconds. Default: 1500. */
   readonly observeTimeoutMs?: number | undefined;
@@ -382,7 +382,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   const evaluateUrl = `${endpoint}/v1/evaluate`;
   const observeUrl = `${endpoint}/v1/observe`;
   const syncUrl = `${endpoint}/v1/sync`;
-  const timeoutMs = config.timeoutMs ?? 100;
+  const timeoutMs = config.timeoutMs ?? 500;
   const observeTimeoutMs = config.observeTimeoutMs ?? 1_500;
   const cbThreshold = config.circuitBreakerThreshold ?? 5;
   const cbCooldownMs = config.circuitBreakerCooldownMs ?? 15_000;

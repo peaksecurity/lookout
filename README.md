@@ -133,7 +133,7 @@ Benchmarked end-to-end across **10 live autonomous AI pentest runs** against ide
 | --- | --- | --- |
 | `apiKey` | *(required)* | Lookout API key (`lk_live_...`). Mode (`observe` or `enforce`) is bound to the key. |
 | `endpoint` | `https://edge.lookout.peaksecurity.us` | Lookout Edge URL, or pair with `fetch` for a Cloudflare Service Binding. |
-| `timeoutMs` | `100` | Fail-open timeout for edge evaluation in milliseconds. |
+| `timeoutMs` | `500` | Fail-open timeout for edge evaluation in milliseconds. |
 | `inspectBodies` | `true` | Inspect sanitized non-GET JSON/form bodies (passwords, tokens, cards, OTPs, and PII are always scrubbed locally). Set `false` for zero request-body egress. |
 | `redactBodyFields` | `[]` | Additional JSON/form request body field names to scrub locally alongside the built-in credential/PII list. |
 | `augmentScannerBundles` | `false` | Opt-in: append strictly validated non-executable route comments to `.js` bundles for flagged automated clients. Customer `.js` files are untouched when `false`. |
