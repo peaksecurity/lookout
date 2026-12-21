@@ -120,8 +120,14 @@ function isHighEntropyCapabilityValue(rawVal: string): boolean {
   const trimmed = rawVal.trim();
   if (trimmed.length < 16 || trimmed.length > 128) return false;
   if (!/^[a-z0-9._~+/-]+$/i.test(trimmed)) return false;
+  if (/^\d+$/.test(trimmed) || !/[a-z]/i.test(trimmed)) return false;
   if (lowEntropyCapabilityUuidRe.test(trimmed)) return false;
-  return new Set(trimmed.toLowerCase()).size >= 6;
+  const entropyBasis = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    trimmed,
+  )
+    ? trimmed.replace(/-/g, "").toLowerCase()
+    : trimmed.toLowerCase();
+  return new Set(entropyBasis).size >= 6;
 }
 
 const sensitiveBodySnakeKeyRe =
@@ -146,7 +152,8 @@ function isSensitiveBodyKey(
   return (
     sensitiveBodySnakeKeyRe.test(key) ||
     sensitiveBodyCamelSuffixRe.test(key) ||
-    sensitiveBodyCamelPrefixRe.test(key)
+    sensitiveBodyCamelPrefixRe.test(key) ||
+    signedBodyCapabilityKeyRe.test(key)
   );
 }
 
@@ -269,10 +276,10 @@ function redactJsonValue(
 }
 
 const rawJsonSecretPairRe =
-  /("(?:[^"\\]{0,64}(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|api[_-]?key|apikey|otp|totp|pin|cvv|cvc|ssn|card[_-]?number|private[_-]?key|email|phone)[^"\\]{0,32})"\s*:\s*)(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?)/gi;
+  /("(?:[^"\\]{0,64}(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|share[_-]?key|api[_-]?key|apikey|otp|totp|pin|cvv|cvc|ssn|card[_-]?number|private[_-]?key|email|phone)[^"\\]{0,32})"\s*:\s*)(?:"(?:\\.|[^"\\])*"|-?\d+(?:\.\d+)?)/gi;
 
 const rawTextSecretRe =
-  /(\b(?:pass(?:word|wd|code)?|pwd|secret|token|api[_-]?key|apikey|otp|pin|cvv|ssn|authorization)\s*[:=]\s*)(?:Bearer\s+)?[^\s&;,"']+/gi;
+  /(\b(?:pass(?:word|wd|code)?|pwd|secret|token|share[_-]?key|api[_-]?key|apikey|otp|pin|cvv|ssn|authorization)\s*[:=]\s*)(?:Bearer\s+)?[^\s&;,"']+/gi;
 
 /**
  * Scrubs passwords, tokens, payment card numbers, OTPs, secrets, and contact

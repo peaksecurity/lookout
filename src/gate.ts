@@ -48,6 +48,8 @@ const templateFileExtRe =
   /\.(png|jpe?g|jfif|pjpeg|pjp|webp|gif|svg|ico|avif|heic|heif|bmp|tiff?|apng|woff2?|ttf|otf|eot|pdf|docx?|xlsx?|pptx?|csv|txt|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|ogv|oga|opus|aac|flac|zip)$/i;
 const dynamicArtifactExtRe =
   /\.(json|xml|txt|md|csv|pdf|png|jpe?g|jfif|pjpeg|pjp|webp|gif|svg|ico|avif|heic|heif|bmp|tiff?|apng|woff2?|ttf|otf|eot|docx?|xlsx?|pptx?|mp4|webm|mov|m4v|mp3|m4a|wav|ogg|ogv|oga|opus|aac|flac|zip)$/i;
+const dynamicWebAssetExtRe =
+  /\.(html?|css|scss|sass|less|m?c?js|jsx|tsx?)$/i;
 const embeddedHexHashRe = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?:[^0-9a-f]|$)/i;
 
 // Paths that must always reach Lookout Edge and never match a local template lease.
@@ -157,10 +159,10 @@ const ssrfUrlKeyRe =
 const externalUrlValueRe = /^https?:\/\/(\[[0-9a-f:.]+\]|[^/?#:]+)/i;
 
 const injectionScreenRe =
-  /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|mouseenter|focus|focusin|focusout|click|auxclick|toggle|pointerenter|animationstart|beforeinput|input|change|submit|cut|copy|paste)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__globals__|__init__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|0xa9\.0xfe\.0xa9\.0xfe|0251\.0376\.0251\.0376|0xa9fea9fe|2852039166|0x7f000001|0x7f\.0\.0\.1|2130706433|0177\.0\.0\.1|017700000001|::ffff:(?:127(?:\.\d{1,3}){3}|7f00:0?1)|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/|\()+?(?:all(?:\s|\/\*[^*]{0,32}\*\/|\()+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|sleep\s+\d+|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|sleep\s+\d+|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
+  /(?:<\s*(?:script|svg|img|iframe|object|embed|body|details|marquee|math|xi:include|xsl:stylesheet)\b|\bon(?:load|error|mouseover|mouseenter|focus|focusin|focusout|click|auxclick|toggle|pointerenter|animationstart|beforeinput|input|change|submit|cut|copy|paste)\s*=|javascript\s*:|\{\{\s*\d+\s*[*+\-/]|\$\{\s*\d+\s*[*+\-/]|<%=\s*\d+\s*[*+\-/]|__class__|__mro__|__subclasses__|__builtins__|__globals__|__init__|__proto__|child_process|java\.lang\.Runtime|(?:^|[/\\])\.\.(?:[/\\]|$)|%2e%2e|%252e|\x00|%00|169\.254\.|(?:169|0251|0xa9)\.(?:16689662|0xfea9fe|077524776)|(?:169|0251|0xa9)\.(?:254|0376|0xfe)\.(?:43518|0xa9fe|0124776)|(?:0251|0xa9)\.(?:254|0376|0xfe)\.(?:169|0251|0xa9)\.(?:254|0376|0xfe)|169\.(?:0376|0xfe)\.(?:169|0251|0xa9)\.(?:254|0376|0xfe)|(?:(?:0{1,4}:){5}|::)ffff:(?:169\.254\.169\.254|a9fe:a9fe)|0xa9fea9fe|2852039166|0x7f000001|0x7f\.0\.0\.1|2130706433|0177\.0\.0\.1|017700000001|::ffff:(?:127(?:\.\d{1,3}){3}|7f00:0?1)|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|file:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|phar:\/\/|expect:\/\/|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/|\()+?(?:all(?:\s|\/\*[^*]{0,32}\*\/|\()+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|extractvalue|updatexml|sleep)\s*\(|\/etc\/(?:passwd|shadow|hosts)|\/proc\/self\/|win\.ini|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|sleep\s+\d+|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|sleep\s+\d+|curl\s+|wget\s+)|<!doctype\b[^>]*\[|<!entity\b|rO0AB[A-Za-z0-9+/=_-]{8,}|!!python\/object|\bO:\d{1,3}:"[A-Za-z0-9_\\]{2,80}":\d{1,3}:\{|System\.(?:Windows|Diagnostics|Reflection|IO|Runtime))/i;
 
 const hardNonProseRe =
-  /(?:169\.254\.|0xa9\.0xfe\.0xa9\.0xfe|0251\.0376\.0251\.0376|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|<!entity\b|<!doctype\b[^>]*\[|__proto__|rO0AB[A-Za-z0-9+/=_-]{8,}|phar:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|expect:\/\/)/i;
+  /(?:169\.254\.|(?:169|0251|0xa9)\.(?:16689662|0xfea9fe|077524776)|(?:169|0251|0xa9)\.(?:254|0376|0xfe)\.(?:43518|0xa9fe|0124776)|(?:0251|0xa9)\.(?:254|0376|0xfe)\.(?:169|0251|0xa9)\.(?:254|0376|0xfe)|169\.(?:0376|0xfe)\.(?:169|0251|0xa9)\.(?:254|0376|0xfe)|(?:(?:0{1,4}:){5}|::)ffff:(?:169\.254\.169\.254|a9fe:a9fe)|0xa9fea9fe|2852039166|metadata\.google|metadata\.goog\b|100\.100\.100\.200|kubernetes\.default\.svc|<!entity\b|<!doctype\b[^>]*\[|__proto__|rO0AB[A-Za-z0-9+/=_-]{8,}|phar:\/\/|gopher:\/\/|dict:\/\/|php:\/\/|expect:\/\/)/i;
 
 const truncatedBodyTamperRe =
   /"(?:__proto__|prototype|\$(?:ne|gt|gte|lt|lte|regex|where|in|nin))"\s*:|"(?:isAdmin|is_admin|isSuperuser|is_superuser|isStaff|is_staff)"\s*:\s*true\b/i;
@@ -216,15 +218,25 @@ function isOpaqueHighEntropySegment(seg: string): boolean {
 
 const lowEntropyUuidRe =
   /^(?:0{8}-0{4}-0{4}-0{4}-[0-9a-f]{12}|f{8}-f{4}-f{4}-f{4}-[0-9a-f]{12}|([0-9a-f])\1{7}-\1{4}-\1{4}-\1{4}-\1{12})$/i;
+const rfcUuidRe =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export function isHighEntropyLocalId(value: string): boolean {
   if (!value) return false;
   const lower = value.toLowerCase();
-  if (boundaryIdValues.has(lower) || lower.startsWith("_lk_redacted_")) {
+  if (
+    boundaryIdValues.has(lower) ||
+    lower.startsWith("_lk_redacted_") ||
+    lower.startsWith("_lk_signed_")
+  ) {
     return false;
   }
   if (uuidRe.test(value)) {
-    return !lowEntropyUuidRe.test(lower);
+    if (lowEntropyUuidRe.test(lower)) return false;
+    if (!rfcUuidRe.test(lower) && new Set(lower.replace(/-/g, "")).size < 4) {
+      return false;
+    }
+    return true;
   }
   if (/^[0-9a-f]{16,}$/.test(lower)) {
     return !/^([0-9a-f])\1+$/.test(lower) && new Set(lower).size >= 4;
@@ -365,6 +377,7 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
 
   const parts = normalized === "/" ? [""] : normalized.split("/");
   let inDynamicOrMedia = false;
+  let hasDynamicId = false;
   let hasOpaqueParentId = false;
   let hasBoundaryId = false;
   const objectIds: string[] = [];
@@ -373,6 +386,7 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
     if (idx === 0 || !seg) return seg;
     if (uuidRe.test(seg) || hexIdRe.test(seg) || prefixedIdRe.test(seg)) {
       inDynamicOrMedia = true;
+      hasDynamicId = true;
       const isBoundary = boundaryIdValues.has(seg.toLowerCase());
       if (
         !isBoundary &&
@@ -386,6 +400,7 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
     }
     if (numericIdRe.test(seg)) {
       inDynamicOrMedia = true;
+      hasDynamicId = true;
       const isNeg = /^-\d+$/.test(seg);
       const isYear = !isNeg && calendarYearRe.test(seg);
       const isPositional = hasOpaqueParentId && !isNeg && /^\d{1,4}$/.test(seg);
@@ -397,11 +412,13 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
     }
     if (dateSegmentRe.test(seg) || isOpaqueHighEntropySegment(seg)) {
       inDynamicOrMedia = true;
+      hasDynamicId = true;
       if (isOpaqueParentLocalSegment(seg)) hasOpaqueParentId = true;
       return "{id}";
     }
     if (embeddedUuidRe.test(seg)) {
       inDynamicOrMedia = true;
+      hasDynamicId = true;
       hasOpaqueParentId = true;
       const extMatch = templateFileExtRe.exec(seg);
       return extMatch?.[1] ? `{file}.${extMatch[1].toLowerCase()}` : "{id}";
@@ -418,6 +435,12 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
       const artifactExt = dynamicArtifactExtRe.exec(seg);
       if (artifactExt?.[1]) {
         return `{file}.${artifactExt[1].toLowerCase()}`;
+      }
+      if (hasDynamicId) {
+        const webExt = dynamicWebAssetExtRe.exec(seg);
+        if (webExt?.[1]) {
+          return `{file}.${webExt[1].toLowerCase()}`;
+        }
       }
     }
     if (mediaContainerSegRe.test(seg)) {
