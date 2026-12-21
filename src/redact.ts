@@ -108,7 +108,21 @@ const sensitiveQueryParamRe =
   /(?:^|[_-])(?:pass(?:word|wd|code|phrase)?|pwd|secret|token|ticket|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|auth|authorization|jwt|session(?:[_-]?id)?|sid|sig|signature|hmac|nonce|state|code|code[_-]?verifier|otp|totp|mfa|pin|reset|verify|verification|magic|invite|key|private[_-]?key|credential|email|phone|ssn|card)(?:$|[_-])/i;
 
 const signedQueryParamRe =
-  /^(?:ticket|sig|signature|x-amz-signature|x-goog-signature|sas|token|access_token)$/i;
+  /^(?:ticket|sig|signature|x-amz-signature|x-goog-signature|sas|token|access_token|share(?:_?token|_?key)|invite(?:_?id|_?token))$/i;
+
+const signedBodyCapabilityKeyRe =
+  /^(?:token|share(?:_?token|_?key)|invite(?:_?token))$/i;
+
+const lowEntropyCapabilityUuidRe =
+  /^(?:0{8}-0{4}-0{4}-0{4}-[0-9a-f]{12}|f{8}-f{4}-f{4}-f{4}-[0-9a-f]{12}|([0-9a-f])\1{7}-\1{4}-\1{4}-\1{4}-\1{12})$/i;
+
+function isHighEntropyCapabilityValue(rawVal: string): boolean {
+  const trimmed = rawVal.trim();
+  if (trimmed.length < 16 || trimmed.length > 128) return false;
+  if (!/^[a-z0-9._~+/-]+$/i.test(trimmed)) return false;
+  if (lowEntropyCapabilityUuidRe.test(trimmed)) return false;
+  return new Set(trimmed.toLowerCase()).size >= 6;
+}
 
 const sensitiveBodySnakeKeyRe =
   /(?:^|[_-])(?:pass(?:word|wd|code|phrase)?|pwd|new[_-]?pass(?:word)?|current[_-]?pass(?:word)?|old[_-]?pass(?:word)?|confirm[_-]?pass(?:word)?|secret|client[_-]?secret|api[_-]?key|apikey|token|access[_-]?token|refresh[_-]?token|id[_-]?token|csrf|xsrf|otp|totp|mfa(?:[_-]?code)?|pin|recovery[_-]?code|backup[_-]?code|ssn|social[_-]?security|tax[_-]?id|card(?:[_-]?number)?|pan|cvv|cvc|csc|expiry|iban|routing[_-]?number|account[_-]?number|bank[_-]?account|private[_-]?key|seed[_-]?phrase|mnemonic|credential|authorization|cookie|email|phone)(?:$|[_-])/i;
@@ -190,11 +204,14 @@ export function sanitizeUrlForWire(rawUrl: string): string {
     } catch {
       // keep rawKey
     }
-    if (sensitiveQueryParamRe.test(decodedKey) && rawVal.length > 0) {
+    if (
+      (sensitiveQueryParamRe.test(decodedKey) ||
+        signedQueryParamRe.test(decodedKey)) &&
+      rawVal.length > 0
+    ) {
       const isSignedCap =
         signedQueryParamRe.test(decodedKey) &&
-        rawVal.length >= 16 &&
-        new Set(rawVal.toLowerCase()).size >= 6;
+        isHighEntropyCapabilityValue(rawVal);
       const prefix = isSignedCap ? "_lk_signed_" : "_lk_redacted_";
       sanitizedPairs.push(`${rawKey}=${prefix}${sha256Hex(rawVal, 12)}`);
     } else {
@@ -226,6 +243,13 @@ function redactJsonValue(
       if (val !== null && typeof val === "object") {
         // Keep structural containers (e.g. NoSQL operator objects) while scrubbing primitives inside.
         nextVal = redactJsonValue(val, extraKeys, depth + 1);
+      } else if (
+        typeof val === "string" &&
+        !(extraKeys && extraKeys.has(key.toLowerCase())) &&
+        signedBodyCapabilityKeyRe.test(key) &&
+        isHighEntropyCapabilityValue(val)
+      ) {
+        nextVal = `_lk_signed_${sha256Hex(val, 12)}`;
       } else if (val !== null && val !== undefined) {
         nextVal = "[REDACTED]";
       } else {
@@ -294,7 +318,15 @@ export function sanitizeBodyForWire(
     const params = new URLSearchParams(bodyText);
     const out = new URLSearchParams();
     for (const [k, v] of params.entries()) {
-      out.append(k, isSensitiveBodyKey(k, extraKeys) && v.length > 0 ? "[REDACTED]" : v);
+      const nextVal =
+        !isSensitiveBodyKey(k, extraKeys) || v.length === 0
+          ? v
+          : !(extraKeys && extraKeys.has(k.toLowerCase())) &&
+              signedBodyCapabilityKeyRe.test(k) &&
+              isHighEntropyCapabilityValue(v)
+            ? `_lk_signed_${sha256Hex(v, 12)}`
+            : "[REDACTED]";
+      out.append(k, nextVal);
     }
     return out.toString();
   }
