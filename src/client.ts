@@ -4,6 +4,7 @@ import {
   isCleanBrowserWithFetchMeta,
   isCleanPublicBrowserHeaders,
   isCleanPublicMediaHeaders,
+  isForgedSyntheticBrowserUa,
   isSharedSyntheticProxyIp,
   normalizeLocalPath,
   screenAndExtractBody,
@@ -1253,10 +1254,11 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
             isCleanBrowserWithFetchMeta(request.headers, authKey !== "anon")));
 
       const rawUa = request.headers.get("user-agent") ?? "";
-      const isMozillaUa = /^mozilla\/5\.0/i.test(rawUa.trim());
+      const isMozillaUa = /^mozilla\/\d+\.\d+/i.test(rawUa.trim());
       const trustedNativeEligible =
         matchedPolicy !== undefined &&
         authTransportClean &&
+        !isForgedSyntheticBrowserUa(rawUa) &&
         gate.isTrustedUa(rawUa) &&
         (!isMozillaUa ||
           (Boolean(request.headers.get("accept-language")) &&

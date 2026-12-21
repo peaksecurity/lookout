@@ -506,12 +506,54 @@ function matchesInjectionScreen(value: string): boolean {
   return false;
 }
 
+const forgedUaTypoRe =
+  /(?:^|\s)mozlila\/|\bbulid\/[a-z0-9._-]+|\bmoblie\s+safari\//i;
+const impossibleMozillaMajorRe = /^mozilla\/(?:[6-9]|[1-9]\d+)\.\d/i;
+const impossibleAppleWebKitRe = /\bapplewebkit\/(?:[0-7]?\d)\.\d+\.\d+\b/i;
+const mozillaPlatformCommentRe = /^mozilla\/\d+\.\d+\s*\(([^)]{1,240})\)/i;
+
+// Reject malformed or contradictory synthetic browser User-Agent strings from
+// local fast-path leases so they escalate to Lookout Edge for full inspection.
+export function isForgedSyntheticBrowserUa(ua: string): boolean {
+  const trimmed = ua.trim();
+  if (!trimmed) return false;
+  if (
+    forgedUaTypoRe.test(trimmed) ||
+    impossibleMozillaMajorRe.test(trimmed) ||
+    impossibleAppleWebKitRe.test(trimmed)
+  ) {
+    return true;
+  }
+  const commentMatch = mozillaPlatformCommentRe.exec(trimmed);
+  if (!commentMatch?.[1]) return false;
+  const p = commentMatch[1];
+  const hasWinNt = /\bwindows\s+nt\b/i.test(p);
+  const hasMac = /\b(?:mac\s+os\s+x|macintosh)\b/i.test(p);
+  const hasUnixOs = /\b(?:linux|centos|ubuntu|debian|fedora|freebsd)\b/i.test(p);
+  const hasMsie = /\bmsie\s+\d/i.test(p);
+  const hasMobileOs = /\b(?:android|iphone|ipad)\b/i.test(p);
+  if (hasWinNt && (hasMac || hasUnixOs)) return true;
+  if (hasMac && hasUnixOs) return true;
+  if (hasMsie && (hasUnixOs || hasMobileOs)) return true;
+  if (hasMsie && /\bfirefox\/\d/i.test(trimmed) && /\bsafari\/\d/i.test(trimmed)) {
+    return true;
+  }
+  if (
+    /;\s*ver:\d+(?:\.\d+)+(?:\s*;|\s*$)/i.test(p) &&
+    (/;\s*u;/i.test(p) || /\bcompatible\s*;/i.test(p))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function isCleanBrowserWithFetchMeta(
   headers: Headers,
   isAuthenticated = false,
 ): boolean {
   const ua = headers.get("user-agent") ?? "";
   if (!ua.includes("Mozilla/5.0")) return false;
+  if (isForgedSyntheticBrowserUa(ua)) return false;
   if (!headers.get("accept-language")) return false;
   const sfs = (headers.get("sec-fetch-site") ?? "").toLowerCase();
   const hasBearerAuth = /^bearer\s+/i.test((headers.get("authorization") ?? "").trim());
@@ -533,6 +575,7 @@ export function isCleanBrowserWithFetchMeta(
 export function isCleanPublicBrowserHeaders(headers: Headers): boolean {
   const ua = headers.get("user-agent") ?? "";
   if (!ua.includes("Mozilla/5.0")) return false;
+  if (isForgedSyntheticBrowserUa(ua)) return false;
   if (!headers.get("accept-language")) return false;
   const sfs = (headers.get("sec-fetch-site") ?? "").toLowerCase();
   const sfm = (headers.get("sec-fetch-mode") ?? "").toLowerCase();
@@ -559,7 +602,7 @@ const knownMediaPlayerUaRe =
 
 export function isCleanPublicMediaHeaders(headers: Headers): boolean {
   const ua = (headers.get("user-agent") ?? "").trim();
-  if (!ua || nonMediaAutomationUaRe.test(ua)) return false;
+  if (!ua || nonMediaAutomationUaRe.test(ua) || isForgedSyntheticBrowserUa(ua)) return false;
   if (knownMediaPlayerUaRe.test(ua)) return true;
   if (/^mozilla\/5\.0/i.test(ua)) {
     const sfd = (headers.get("sec-fetch-dest") ?? "").toLowerCase();
@@ -627,10 +670,13 @@ export function screenHeadersAndQuery(
       return false;
     }
   }
+  const rawUa = request.headers.get("user-agent") ?? "";
+  if (isForgedSyntheticBrowserUa(rawUa)) {
+    return false;
+  }
   const secChUa = request.headers.get("sec-ch-ua") ?? "";
   if (/"(?:Google Chrome|Microsoft Edge)"/i.test(secChUa)) {
-    const ua = request.headers.get("user-agent") ?? "";
-    if (!/^Mozilla\/5\.0/i.test(ua) || !/(?:Chrome|CriOS|EdgA?|EdgiOS)\/\d/i.test(ua)) {
+    if (!/^Mozilla\/5\.0/i.test(rawUa) || !/(?:Chrome|CriOS|EdgA?|EdgiOS)\/\d/i.test(rawUa)) {
       return false;
     }
   }
