@@ -114,13 +114,17 @@ const signedBodyCapabilityKeyRe =
   /^(?:token|share(?:_?token|_?key)|invite(?:_?token))$/i;
 
 const lowEntropyCapabilityUuidRe =
-  /^(?:0{8}-0{4}-0{4}-0{4}-[0-9a-f]{12}|f{8}-f{4}-f{4}-f{4}-[0-9a-f]{12}|([0-9a-f])\1{7}-\1{4}-\1{4}-\1{4}-\1{12})$/i;
+  /^(?:0{8}-0{4}-[0-9a-f]0{3}-[0-9a-f]0{3}-[0-9a-f]{12}|0{7}[0-9a-f]-0{4}-[0-9a-f]0{3}-[0-9a-f]0{3}-0{10}[0-9a-f]{2}|f{8}-f{4}-[0-9a-f]f{3}-[0-9a-f]f{3}-f{11}[0ef]|f{8}-f{4}-f{4}-f{4}-[0-9a-f]{12}|([0-9a-f])\1{7}-\1{4}-\1{4}-\1{4}-\1{12})$/i;
 
 function isHighEntropyCapabilityValue(rawVal: string): boolean {
   const trimmed = rawVal.trim();
   if (trimmed.length < 16 || trimmed.length > 128) return false;
+  if (/^_lk_(?:signed|redacted)_/i.test(trimmed)) return false;
   if (!/^[a-z0-9._~+/-]+$/i.test(trimmed)) return false;
   if (/^\d+$/.test(trimmed) || !/[a-z]/i.test(trimmed)) return false;
+  if (!/\d/.test(trimmed) && !(/[a-z]/.test(trimmed) && /[A-Z]/.test(trimmed))) {
+    return false;
+  }
   if (lowEntropyCapabilityUuidRe.test(trimmed)) return false;
   const entropyBasis = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
     trimmed,
