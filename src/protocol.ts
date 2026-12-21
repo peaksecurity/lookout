@@ -165,6 +165,7 @@ export type EvaluateWireResponse =
       readonly v: 1;
       readonly decisionId: string;
       readonly action: "allow";
+      readonly mode?: "observe" | "enforce" | undefined;
       readonly observe?: ObserveDirective | undefined;
       /** Optional short-TTL local fast-path lease issued by Lookout Edge. */
       readonly lease?: LeaseDirective | undefined;
@@ -216,6 +217,7 @@ export interface SyncWireRequest {
 export interface SyncWireResponse {
   readonly v: 1;
   readonly policyVersion: number;
+  readonly mode?: "observe" | "enforce" | undefined;
   readonly hotIpHashes?: readonly string[] | undefined;
   readonly templates?: readonly TemplatePolicyDirective[] | undefined;
   readonly trustedUaHashes?: readonly string[] | undefined;

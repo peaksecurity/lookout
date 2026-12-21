@@ -6,6 +6,7 @@ import {
   isCleanPublicMediaHeaders,
   isForgedSyntheticBrowserUa,
   isSharedSyntheticProxyIp,
+  isUnambiguousAttackPath,
   normalizeLocalPath,
   screenAndExtractBody,
   screenHeadersAndQuery,
@@ -163,6 +164,7 @@ interface CachedEdgePolicy {
   readonly fetchedAt: number;
   readonly ttlSec: number;
   readonly policyVersion: number;
+  readonly mode?: "observe" | "enforce" | undefined;
   readonly hotIpHashes?: readonly string[] | undefined;
   readonly templates?: readonly TemplatePolicyDirective[] | undefined;
   readonly trustedUaHashes?: readonly string[] | undefined;
@@ -445,6 +447,8 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   let hasCompletedSync = false;
   let lastOrigin: string | undefined;
   let lastEdgeHydrateMissAt = 0;
+  let edgeHydrateInFlight = 0;
+  let knownMode: "observe" | "enforce" | undefined;
   let lastEdgeWriteAt = 0;
   let noTplMisses = 0;
   let lastNoTplHealAt = 0;
@@ -501,7 +505,8 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
   ): Promise<void> {
     if (
       (!snapshot.templates || snapshot.templates.length === 0) &&
-      (!snapshot.trustedUaHashes || snapshot.trustedUaHashes.length === 0)
+      (!snapshot.trustedUaHashes || snapshot.trustedUaHashes.length === 0) &&
+      !snapshot.mode
     ) {
       return;
     }
@@ -591,6 +596,8 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         );
       }
 
+      const mergedMode = snapshot.mode ?? (existingValid ? existing.mode : undefined) ?? knownMode;
+
       await writeEdgePolicyCache(origin, {
         v: 1,
         fetchedAt: now,
@@ -599,6 +606,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
             ? EDGE_CACHE_HOT_TTL_SEC
             : snapshot.ttlSec || EDGE_CACHE_QUIET_TTL_SEC,
         policyVersion: mergedVersion,
+        ...(mergedMode ? { mode: mergedMode } : {}),
         hotIpHashes: mergedHotIps,
         templates: mergedTemplates,
         trustedUaHashes: [...mergedTrustedUas],
@@ -624,11 +632,15 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     now: number,
   ): Promise<void> {
     if (isSharedSyntheticProxyIp(peerIp)) return;
+    const alreadySynced = gate.isSyncedHotIp(peerIp);
     const ipHash = gate.addSyncedHotIp(peerIp);
     if (!ipHash) {
-      await deleteEdgePolicyCache(origin);
+      if (hasCompletedSync) {
+        await deleteEdgePolicyCache(origin);
+      }
       return;
     }
+    if (alreadySynced) return;
     try {
       const existing = await readEdgePolicyCache(origin);
       const templates =
@@ -639,8 +651,11 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         existing?.trustedUaHashes && existing.trustedUaHashes.length > 0
           ? existing.trustedUaHashes
           : gate.exportTrustedUaHashes();
-      if (templates.length === 0 && trustedUaHashes.length === 0) {
-        await deleteEdgePolicyCache(origin);
+      const effectiveMode = knownMode ?? existing?.mode;
+      if (templates.length === 0 && trustedUaHashes.length === 0 && !effectiveMode) {
+        if (existing) {
+          await deleteEdgePolicyCache(origin);
+        }
         return;
       }
       const mergedHot = new Set<string>(existing?.hotIpHashes ?? gate.exportSyncedHotIpHashes());
@@ -651,12 +666,15 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         fetchedAt: now,
         ttlSec: EDGE_CACHE_HOT_TTL_SEC,
         policyVersion: existing?.policyVersion ?? (gate.knownPolicyVersion() || 1),
+        ...(effectiveMode ? { mode: effectiveMode } : {}),
         hotIpHashes: hotList,
         templates,
         trustedUaHashes,
       });
     } catch {
-      await deleteEdgePolicyCache(origin);
+      if (hasCompletedSync) {
+        await deleteEdgePolicyCache(origin);
+      }
     }
   }
 
@@ -664,10 +682,16 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     if (!cached) return false;
     const ttlMs = Math.max(1, cached.ttlSec || EDGE_CACHE_QUIET_TTL_SEC) * 1_000;
     if (now - cached.fetchedAt >= ttlMs) return false;
+    if (cached.mode === "enforce" || cached.mode === "observe") {
+      knownMode = cached.mode;
+    }
     if (
       (!cached.templates || cached.templates.length === 0) &&
       (!cached.trustedUaHashes || cached.trustedUaHashes.length === 0)
     ) {
+      if (cached.hotIpHashes && cached.hotIpHashes.length > 0) {
+        gate.applySync(cached.policyVersion, cached.hotIpHashes, undefined, undefined, now);
+      }
       return false;
     }
     hasCompletedSync = true;
@@ -685,6 +709,8 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     if (!getEdgeCacheStorage()) return false;
     if (hasCompletedSync) return true;
     if (now - lastEdgeHydrateMissAt < BOOTSTRAP_RETRY_MS) return false;
+    if (edgeHydrateInFlight >= 12) return false;
+    edgeHydrateInFlight += 1;
     try {
       const cached = await readEdgePolicyCache(origin);
       const curNow = Date.now();
@@ -698,6 +724,8 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     } catch {
       lastEdgeHydrateMissAt = Date.now();
       return false;
+    } finally {
+      edgeHydrateInFlight = Math.max(0, edgeHydrateInFlight - 1);
     }
   }
 
@@ -1027,6 +1055,9 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
           if (data && data.v === 1 && typeof data.policyVersion === "number") {
             const appliedAt = Date.now();
             hasCompletedSync = true;
+            if (data.mode === "enforce" || data.mode === "observe") {
+              knownMode = data.mode;
+            }
             if (data.templates && data.templates.length > 0) {
               noTplMisses = 0;
             }
@@ -1050,6 +1081,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
                   fetchedAt: appliedAt,
                   ttlSec,
                   policyVersion: data.policyVersion,
+                  ...(knownMode ? { mode: knownMode } : {}),
                   hotIpHashes: hotHashes,
                   templates,
                   trustedUaHashes: trustedUas,
@@ -1094,16 +1126,21 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     const method = request.method.toUpperCase();
     const isReadMethod = method === "GET" || method === "HEAD";
     const peerIp = meta.peerIp?.trim() || undefined;
+    const isHardProbe = isUnambiguousAttackPath(request.url);
+    const norm = localCacheEnabled ? normalizeLocalPath(request.url) : undefined;
+    const disqualifyingHeaders = hasLeaseDisqualifyingHeaders(request.headers, trustProxy);
+    const preHydrateHot = isPeerHot(peerIp, now);
     if (
       localCacheEnabled &&
       edgeCacheEnabled &&
       !hasCompletedSync &&
-      requestOrigin
+      requestOrigin &&
+      ((!norm?.anomalous && !preHydrateHot && !disqualifyingHeaders) ||
+        (knownMode === undefined && edgeHydrateInFlight === 0))
     ) {
       await hydrateFromEdgeCache(requestOrigin, now);
     }
     const peerHot = isPeerHot(peerIp, now);
-    const disqualifyingHeaders = hasLeaseDisqualifyingHeaders(request.headers, trustProxy);
     const leaseEligible = localCacheEnabled && isReadMethod && !disqualifyingHeaders && !peerHot;
 
     const sanitizedHeaders = buildSanitizedHeaders(
@@ -1219,7 +1256,6 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     let localMissReason: LocalMissReason | undefined = localCacheEnabled
       ? undefined
       : "disabled";
-    const norm = localCacheEnabled ? normalizeLocalPath(request.url) : undefined;
 
     if (localCacheEnabled && (!norm || norm.anomalous)) {
       localMissReason = "anom";
@@ -1434,10 +1470,32 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
       }
     }
 
+    const fallbackEvaluation = (): LookoutEvaluation => {
+      if (isHardProbe && knownMode === "enforce" && authCircuitOpenUntil === 0) {
+        const failNow = Date.now();
+        markPeerHot(peerIp, failNow);
+        return {
+          action: "respond",
+          decisionId: "lk_local_failclosed",
+          peerIp,
+          response: new Response("Forbidden", {
+            status: 403,
+            headers: {
+              "content-type": "text/plain; charset=utf-8",
+              "x-content-type-options": "nosniff",
+              "cache-control": "no-store",
+            },
+          }),
+        };
+      }
+      return { action: "allow" };
+    };
+
+    const suppressCircuitPoison = isHardProbe || peerHot;
     let isHalfOpenProbe = false;
     if (circuitOpenUntil > 0) {
       if (now < circuitOpenUntil || halfOpenInFlight) {
-        return { action: "allow" };
+        return fallbackEvaluation();
       }
       halfOpenInFlight = true;
       isHalfOpenProbe = true;
@@ -1485,17 +1543,27 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         return { action: "allow" };
       }
       if (!res.ok) {
-        recordFailure(new Error(`Lookout evaluate HTTP ${res.status}`), isHalfOpenProbe);
-        return { action: "allow" };
+        const err = new Error(`Lookout evaluate HTTP ${res.status}`);
+        if (suppressCircuitPoison && !isHalfOpenProbe) {
+          config.onError?.(err);
+        } else {
+          recordFailure(err, isHalfOpenProbe);
+        }
+        return fallbackEvaluation();
       }
       wire = (await res.json()) as EvaluateWireResponse;
       recordSuccess(isHalfOpenProbe);
     } catch (error) {
-      recordFailure(error, isHalfOpenProbe);
-      return { action: "allow" };
+      if (suppressCircuitPoison && !isHalfOpenProbe) {
+        config.onError?.(error);
+      } else {
+        recordFailure(error, isHalfOpenProbe);
+      }
+      return fallbackEvaluation();
     }
 
     if (wire.action === "respond") {
+      knownMode = "enforce";
       const respNow = Date.now();
       const wasHot = isPeerHot(peerIp, respNow);
       markPeerHot(peerIp, respNow);
@@ -1550,6 +1618,9 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     }
 
     const postNow = Date.now();
+    if (wire.mode === "enforce" || wire.mode === "observe") {
+      knownMode = wire.mode;
+    }
     if (wire.invalidatePeerIp) {
       const wasHot = isPeerHot(peerIp, postNow);
       markPeerHot(peerIp, postNow);
@@ -1612,6 +1683,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
               fetchedAt: postNow,
               ttlSec: hotHashes.length > 0 ? EDGE_CACHE_HOT_TTL_SEC : EDGE_CACHE_QUIET_TTL_SEC,
               policyVersion: gate.knownPolicyVersion() || 1,
+              ...(knownMode ? { mode: knownMode } : {}),
               hotIpHashes: hotHashes,
               templates: gate.exportTemplates(postNow),
               trustedUaHashes: gate.exportTrustedUaHashes(),
