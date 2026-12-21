@@ -56,12 +56,29 @@ const referralCodeParentSegRe =
   /^(?:r|ref|referral|referrals|invite|invites|redeem)$/i;
 const shortAlnumCodeRe =
   /^(?=[A-Z0-9]{5,12}$)(?=.*[A-Z])(?=.*\d)[A-Z0-9]+$/;
+const invisibleFormatCharRe =
+  /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/;
+const invisibleFormatCharGlobalRe =
+  /[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+/g;
+const trailingProbeNoiseRe = /[\s.]+$/;
+const ntfsAdsSuffixRe = /::\$data$/i;
 const sensitiveDynamicLeafExtRe =
-  /\.(?:php[3457s]?|phtml|phar|asp|aspx|ashx|jsp|jspx|cgi|pl|env|sql|bak|bkp|backup|old|orig|save|tmp|swp|swo|dist|key|pem|p12|pfx|ppk|kdbx|jks|keystore|htpasswd|htaccess|config|conf|cfg|ini|ya?ml|toml|log|sh|bash|zsh|exe|dll|bat|ps1|map|sqlite3?|db|dump|tar|tgz|gz|bz2|xz|7z|rar|dat|plist)(?:$|[\s()[\]~.;,])/i;
+  /\.(?:php[3457s]?|phtml|phar|asp|aspx|ashx|jsp|jspx|cgi|pl|env|sql|bak|bkp|backup|old|orig|save|tmp|swp|swo|dist|key|pem|p12|pfx|ppk|kdbx|jks|keystore|htpasswd|htaccess|config|conf|cfg|ini|ya?ml|toml|log|sh|bash|zsh|exe|dll|bat|ps1|map|sqlite3?|db|dump|tar|tgz|gz|bz2|xz|7z|rar|dat|plist)(?:$|[^a-z0-9])/i;
 const safeDynamicLeafExtRe = /\.([a-z][a-z0-9]{1,9})$/i;
 const sensitiveLeafNameRe =
-  /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts|passwd|shadow|local_settings|production|settings|config|secrets?)(?:$|[\s.()[\]~])/i;
+  /^(?:(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts|passwd|shadow|local_settings)(?:$|[^a-z0-9])|(?:production|settings|config|secrets?)(?:$|[^a-z0-9_-]))/i;
 const userTitleLeafRe = /[\s:()[\]—–]|[^\x20-\x7e]/;
+
+function trimTrailingProbeChars(path: string): string {
+  let out = invisibleFormatCharRe.test(path)
+    ? path.replace(invisibleFormatCharGlobalRe, "")
+    : path;
+  out = out.replace(trailingProbeNoiseRe, "");
+  if (ntfsAdsSuffixRe.test(out)) {
+    out = out.replace(ntfsAdsSuffixRe, "").replace(trailingProbeNoiseRe, "");
+  }
+  return out || "/";
+}
 const embeddedHexHashRe = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?:[^0-9a-f]|$)/i;
 
 // Paths that must always reach Lookout Edge and never match a local template lease.
@@ -87,9 +104,7 @@ export function isUnambiguousAttackPath(rawUrl: string): boolean {
   }
   if (/(?:^|[/\\])\.\.(?:[/\\;]|$)|\x00/.test(decoded)) return true;
   const normalized = decoded.length > 1 ? decoded.replace(/\/+$/, "") : decoded;
-  const trimmedProbePath = /[\s.]$/.test(normalized)
-    ? normalized.replace(/[\s.]+$/, "") || "/"
-    : normalized;
+  const trimmedProbePath = trimTrailingProbeChars(normalized);
   return unambiguousSecretPathRe.test(trimmedProbePath);
 }
 
@@ -401,9 +416,7 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
   }
 
   const normalized = decoded.length > 1 ? decoded.replace(/\/+$/, "") : decoded;
-  const trimmedForCheck = /[\s.]$/.test(normalized)
-    ? normalized.replace(/[\s.]+$/, "") || "/"
-    : normalized;
+  const trimmedForCheck = trimTrailingProbeChars(normalized);
   if (
     nonLeaseablePathRe.test(normalized) ||
     (trimmedForCheck !== normalized && nonLeaseablePathRe.test(trimmedForCheck)) ||
@@ -498,6 +511,7 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
         if (
           inMediaContainer &&
           seg === seg.trim() &&
+          !invisibleFormatCharRe.test(seg) &&
           !seg.startsWith(".") &&
           !seg.endsWith(".") &&
           !sensitiveDynamicLeafExtRe.test(seg) &&
