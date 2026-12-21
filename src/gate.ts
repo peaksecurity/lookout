@@ -509,8 +509,29 @@ function matchesInjectionScreen(value: string): boolean {
 const forgedUaTypoRe =
   /(?:^|\s)mozlila\/|\bbulid\/[a-z0-9._-]+|\bmoblie\s+safari\//i;
 const impossibleMozillaMajorRe = /^mozilla\/(?:[6-9]|[1-9]\d+)\.\d/i;
-const impossibleAppleWebKitRe = /\bapplewebkit\/(?:[0-7]?\d)\.\d+\.\d+\b/i;
-const mozillaPlatformCommentRe = /^mozilla\/\d+\.\d+\s*\(([^)]{1,240})\)/i;
+const impossibleAppleWebKitRe = /\bapplewebkit\/(?:[0-7]?\d)\.\d+(?:\.\d+)?\b/i;
+const impossibleGeckoThreePartRe = /\bgecko\/\d+\.\d+\.\d+\b/i;
+const mozillaCommentStartRe = /^mozilla\/\d+\.\d+\s*\(/i;
+
+function extractMozillaPlatformComment(trimmed: string): string | undefined {
+  const m = mozillaCommentStartRe.exec(trimmed);
+  if (!m) return undefined;
+  const openIdx = m[0].length - 1;
+  const limit = Math.min(trimmed.length, openIdx + 2048);
+  let depth = 0;
+  for (let i = openIdx; i < limit; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return trimmed.slice(openIdx + 1, i);
+      }
+    }
+  }
+  return trimmed.slice(openIdx + 1, limit);
+}
 
 // Reject malformed or contradictory synthetic browser User-Agent strings from
 // local fast-path leases so they escalate to Lookout Edge for full inspection.
@@ -520,28 +541,33 @@ export function isForgedSyntheticBrowserUa(ua: string): boolean {
   if (
     forgedUaTypoRe.test(trimmed) ||
     impossibleMozillaMajorRe.test(trimmed) ||
-    impossibleAppleWebKitRe.test(trimmed)
+    impossibleAppleWebKitRe.test(trimmed) ||
+    impossibleGeckoThreePartRe.test(trimmed)
   ) {
     return true;
   }
-  const commentMatch = mozillaPlatformCommentRe.exec(trimmed);
-  if (!commentMatch?.[1]) return false;
-  const p = commentMatch[1];
-  const hasWinNt = /\bwindows\s+nt\b/i.test(p);
+  if (/(?:\bchrome|\bchromium)\/\d/i.test(trimmed) && /\bfirefox\/\d/i.test(trimmed)) {
+    return true;
+  }
+  const p = extractMozillaPlatformComment(trimmed);
+  if (!p) return false;
+  const hasDesktopWin = /\b(?:windows\s+nt|win64|wow64)\b/i.test(p);
   const hasMac = /\b(?:mac\s+os\s+x|macintosh)\b/i.test(p);
-  const hasUnixOs = /\b(?:linux|centos|ubuntu|debian|fedora|freebsd)\b/i.test(p);
+  const hasDesktopLinuxDistro = /\b(?:gentoo|ubuntu|debian|centos|fedora|freebsd)\b/i.test(p);
+  const hasUnixOs = /\b(?:linux|x11)\b/i.test(p) || hasDesktopLinuxDistro;
+  const hasAndroid = /\bandroid\b/i.test(p);
+  const hasIos = /\b(?:iphone|ipad)\b/i.test(p);
+  const hasMobileOs = hasAndroid || hasIos;
   const hasMsie = /\bmsie\s+\d/i.test(p);
-  const hasMobileOs = /\b(?:android|iphone|ipad)\b/i.test(p);
-  if (hasWinNt && (hasMac || hasUnixOs)) return true;
+  if (hasDesktopWin && (hasMac || hasUnixOs || hasMobileOs)) return true;
   if (hasMac && hasUnixOs) return true;
+  if (hasAndroid && hasDesktopLinuxDistro) return true;
+  if (hasIos && hasUnixOs) return true;
   if (hasMsie && (hasUnixOs || hasMobileOs)) return true;
-  if (hasMsie && /\bfirefox\/\d/i.test(trimmed) && /\bsafari\/\d/i.test(trimmed)) {
+  if (hasMsie && /\b(?:gecko|safari|firefox|chrome|chromium)\/\d/i.test(trimmed)) {
     return true;
   }
-  if (
-    /;\s*ver:\d+(?:\.\d+)+(?:\s*;|\s*$)/i.test(p) &&
-    (/;\s*u;/i.test(p) || /\bcompatible\s*;/i.test(p))
-  ) {
+  if (/;\s*(?:ver|rev):\d+(?:\.\d+)+(?:\s*;|\s*$)/i.test(p)) {
     return true;
   }
   return false;
