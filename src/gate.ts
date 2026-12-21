@@ -57,10 +57,10 @@ const referralCodeParentSegRe =
 const shortAlnumCodeRe =
   /^(?=[A-Z0-9]{5,12}$)(?=.*[A-Z])(?=.*\d)[A-Z0-9]+$/;
 const sensitiveDynamicLeafExtRe =
-  /\.(?:php[3457s]?|phtml|phar|asp|aspx|ashx|jsp|jspx|cgi|pl|env|sql|bak|bkp|backup|old|orig|save|tmp|swp|swo|dist|key|pem|p12|pfx|ppk|kdbx|jks|keystore|htpasswd|htaccess|config|conf|cfg|ini|ya?ml|toml|log|sh|bash|zsh|exe|dll|bat|ps1|map|sqlite3?|db|dump|tar|tgz|gz|bz2|xz|7z|rar|dat|plist)$/i;
+  /\.(?:php[3457s]?|phtml|phar|asp|aspx|ashx|jsp|jspx|cgi|pl|env|sql|bak|bkp|backup|old|orig|save|tmp|swp|swo|dist|key|pem|p12|pfx|ppk|kdbx|jks|keystore|htpasswd|htaccess|config|conf|cfg|ini|ya?ml|toml|log|sh|bash|zsh|exe|dll|bat|ps1|map|sqlite3?|db|dump|tar|tgz|gz|bz2|xz|7z|rar|dat|plist)(?:$|[\s()[\]~.;,])/i;
 const safeDynamicLeafExtRe = /\.([a-z][a-z0-9]{1,9})$/i;
-const sensitiveLeafStemRe =
-  /^(?:local_settings|production|settings|config|secrets?)$/i;
+const sensitiveLeafNameRe =
+  /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts|passwd|shadow|local_settings|production|settings|config|secrets?)(?:$|[\s.()[\]~])/i;
 const userTitleLeafRe = /[\s:()[\]—–]|[^\x20-\x7e]/;
 const embeddedHexHashRe = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?:[^0-9a-f]|$)/i;
 
@@ -87,7 +87,10 @@ export function isUnambiguousAttackPath(rawUrl: string): boolean {
   }
   if (/(?:^|[/\\])\.\.(?:[/\\;]|$)|\x00/.test(decoded)) return true;
   const normalized = decoded.length > 1 ? decoded.replace(/\/+$/, "") : decoded;
-  return unambiguousSecretPathRe.test(normalized);
+  const trimmedProbePath = /[\s.]$/.test(normalized)
+    ? normalized.replace(/[\s.]+$/, "") || "/"
+    : normalized;
+  return unambiguousSecretPathRe.test(trimmedProbePath);
 }
 
 // Cloudflare Worker-to-Worker subrequest synthetic peer IP (shared across all
@@ -398,8 +401,12 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
   }
 
   const normalized = decoded.length > 1 ? decoded.replace(/\/+$/, "") : decoded;
+  const trimmedForCheck = /[\s.]$/.test(normalized)
+    ? normalized.replace(/[\s.]+$/, "") || "/"
+    : normalized;
   if (
     nonLeaseablePathRe.test(normalized) ||
+    (trimmedForCheck !== normalized && nonLeaseablePathRe.test(trimmedForCheck)) ||
     (sensitiveSegmentPathRe.test(normalized) &&
       nextSegmentPrefetchPathRe.test(normalized))
   ) {
@@ -490,16 +497,17 @@ export function normalizeLocalPath(rawUrl: string): LocalNormalizedPath {
         }
         if (
           inMediaContainer &&
+          seg === seg.trim() &&
           !seg.startsWith(".") &&
-          !sensitiveDynamicLeafExtRe.test(seg)
+          !seg.endsWith(".") &&
+          !sensitiveDynamicLeafExtRe.test(seg) &&
+          !sensitiveLeafNameRe.test(seg)
         ) {
           const safeExt = safeDynamicLeafExtRe.exec(seg);
           if (safeExt?.[1] && safeExt.index > 0) {
-            const stem = seg.slice(0, safeExt.index);
-            if (!sensitiveLeafStemRe.test(stem)) {
-              return `{file}.${safeExt[1].toLowerCase()}`;
-            }
-          } else if (userTitleLeafRe.test(seg)) {
+            return `{file}.${safeExt[1].toLowerCase()}`;
+          }
+          if (userTitleLeafRe.test(seg)) {
             return "{file}";
           }
         }
