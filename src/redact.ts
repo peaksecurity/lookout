@@ -101,6 +101,12 @@ const opaqueIdRe =
 const jsonNumericIdRe =
   /"(?:id|[a-z0-9_]*_id|[a-z0-9]+Id)"\s*:\s*"?([1-9]\d{0,11})"?/gi;
 
+const jsonHexIdRe =
+  /"(_?id|[a-z0-9_]*_id|[a-z0-9]+Id)"\s*:\s*"([0-9a-f]{16,24})"/gi;
+
+const sensitiveEntityIdKeyRe =
+  /^(?:session|token|secret|key|csrf|xsrf|nonce|auth)_?id$/i;
+
 const linkNumericIdRe =
   /(?:href|action|url|path)["'=:\s]+[^"'\s>]{0,200}\/([1-9]\d{0,11})(?=[/?#"'\s]|$)/gi;
 
@@ -395,18 +401,48 @@ export function buildSafeScriptComment(
 const maliciousJwtKidRe =
   /(?:(?:^|[/\\])\.\.(?:;|%3b|[/\\]|$)|%2e%2e|%252e|\0|%00|\/etc\/(?:passwd|shadow|hosts)|win\.ini|'\s*(?:or|and)\s*['"\d]\s*=|union(?:\s|\/\*[^*]{0,32}\*\/|\()+?(?:all(?:\s|\/\*[^*]{0,32}\*\/|\()+)?select\b|(?:pg_sleep|waitfor\s+delay|benchmark|sleep)\s*\(|(?:[;|`]|&&|\|\|)\s*(?:cat\s+\/|whoami\b|id\b|uname\b|sleep\s+\d+|curl\s+|wget\s+|sh\s+-c|bash\s+-)|\$\(\s*(?:id|whoami|cat\s+\/|uname\b|sleep\s+\d+|curl\s+|wget\s+))/i;
 
+const jwtHeaderHintPattern =
+  "(?:ey[AIJKL]|ew[ko0]|IHs|C[Xn]s|DXs|(?:IC|CS|Ci|DS)[AB]|(?:IA|CQ|Cg|DQ)[klop01])";
+const jwtTokenHintRe = new RegExp(
+  `\\b(?:${jwtHeaderHintPattern}[A-Za-z0-9_-]{9,}|e30)\\.[A-Za-z0-9_-]{2,}\\.`,
+);
+const tokenPctRe =
+  /%(09|20|2[bBdDeEfF]|3[0-9aA]|4[1-9a-fA-F]|5[0-9aAfF]|6[1-9a-fA-F]|7[0-9aA])/g;
+const primarySessionCookieRe =
+  /^(?:__(?:host|secure)-)?(?:connect\.sid|session|sid|_session)(?:\.sig)?$/i;
+const exactSessionCookieRe =
+  /^(?:__(?:host|secure)-)?(?:sess|session_?id|auth|auth_?token|access_?token|id_?token|refresh_?token|jwt|token|next-auth\.session-token|user_?session)(?:\.sig)?$/i;
+const sessionCookieHintRe =
+  /(?:^|[._-])(?:sid|sess|session|auth|token|jwt|access|refresh|login|user|account|identity)(?:$|[._-])/i;
+
 interface MalformedJwtInfo {
   readonly headerSeg: string;
   readonly hasSig: boolean;
+}
+
+const FAIL_CLOSED_JWT_INFO: MalformedJwtInfo = {
+  headerSeg: "eyJhbGciOiJub25lIn0",
+  hasSig: false,
+};
+
+function normalizeCookieJwtPct(text: string): string {
+  if (!text.includes("%")) return text;
+  return text.replace(tokenPctRe, (_match, hex: string) =>
+    String.fromCharCode(parseInt(hex, 16)),
+  );
 }
 
 function inspectMalformedJwtToken(
   rawToken: string,
   fromCookie: boolean,
 ): MalformedJwtInfo | undefined {
-  const token = fromCookie
-    ? rawToken.trim()
-    : rawToken.replace(/^bearer\s+/i, "").trim();
+  const token = rawToken
+    .trim()
+    .replace(
+      fromCookie ? /^(?:Bearer|Token|JWT)[\s+]+/i : /^(?:Bearer|Token|JWT)\s+/i,
+      "",
+    )
+    .trim();
   const parts = token.split(".");
   if (parts.length !== 3) return undefined;
   const headerSeg = parts[0]!;
@@ -472,33 +508,142 @@ function inspectMalformedJwtToken(
   return undefined;
 }
 
-function hasMalformedBearerJwt(rawAuth: string | null): boolean {
-  if (!rawAuth) return false;
-  const trimmed = rawAuth.trim();
-  if (!/^bearer\s+/i.test(trimmed)) return false;
-  return inspectMalformedJwtToken(trimmed, false) !== undefined;
+const MAX_AUTH_HEADER_JWT_INSPECT = 32;
+const MAX_COOKIE_JWT_INSPECT = 64;
+
+function findMalformedAuthHeaderJwt(
+  rawAuth: string | null,
+  fromCookie = false,
+): MalformedJwtInfo | undefined {
+  if (!rawAuth) return undefined;
+  if (!rawAuth.includes(",")) {
+    return inspectMalformedJwtToken(rawAuth, fromCookie);
+  }
+  const authScan = rawAuth.length > 32_768 ? rawAuth.slice(0, 32_768) : rawAuth;
+  if (!jwtTokenHintRe.test(authScan)) return undefined;
+  const parts: string[] = [];
+  const distinctJwtParts = new Set<string>();
+  for (const seg of authScan.split(",")) {
+    const trimmed = seg.trim();
+    const firstDot = trimmed.indexOf(".");
+    if (
+      firstDot < 0 ||
+      trimmed.indexOf(".", firstDot + 1) < 0 ||
+      !jwtTokenHintRe.test(trimmed)
+    ) {
+      continue;
+    }
+    parts.push(trimmed);
+    distinctJwtParts.add(trimmed);
+  }
+  const seenParts = new Set<string>();
+  let inspected = 0;
+  let lo = 0;
+  let hi = parts.length - 1;
+  while (lo <= hi && inspected < MAX_AUTH_HEADER_JWT_INSPECT) {
+    const vLo = parts[lo]!;
+    if (!seenParts.has(vLo)) {
+      seenParts.add(vLo);
+      inspected += 1;
+      const found = inspectMalformedJwtToken(vLo, fromCookie);
+      if (found) return found;
+    }
+    if (hi > lo && inspected < MAX_AUTH_HEADER_JWT_INSPECT) {
+      const vHi = parts[hi]!;
+      if (!seenParts.has(vHi)) {
+        seenParts.add(vHi);
+        inspected += 1;
+        const found = inspectMalformedJwtToken(vHi, fromCookie);
+        if (found) return found;
+      }
+    }
+    lo += 1;
+    hi -= 1;
+  }
+  if (distinctJwtParts.size > MAX_AUTH_HEADER_JWT_INSPECT) {
+    return FAIL_CLOSED_JWT_INFO;
+  }
+  return undefined;
 }
 
 function findMalformedCookieJwt(rawCookie: string | null): MalformedJwtInfo | undefined {
-  if (!rawCookie || !rawCookie.includes("eyJ")) return undefined;
-  const maxScan = 8_192;
-  const truncated = rawCookie.length > maxScan && rawCookie[maxScan] !== ";";
-  const pairs = rawCookie.slice(0, maxScan).split(";");
-  const limit = Math.min(truncated ? pairs.length - 1 : pairs.length, 32);
-  for (let i = 0; i < limit; i += 1) {
-    const pair = pairs[i]!;
+  if (!rawCookie) return undefined;
+  const cookieScan = normalizeCookieJwtPct(
+    rawCookie.length > 65_536 ? rawCookie.slice(0, 65_536) : rawCookie,
+  );
+  if (!jwtTokenHintRe.test(cookieScan)) return undefined;
+
+  const tier0a: string[] = [];
+  const tier0b: string[] = [];
+  const tier1: string[] = [];
+  const tier2: string[] = [];
+  const sessionDistinct = new Set<string>();
+
+  for (const pair of cookieScan.split(";")) {
     const eq = pair.indexOf("=");
     if (eq < 0) continue;
     let val = pair.slice(eq + 1).trim();
     if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
       val = val.slice(1, -1).trim();
     }
-    if (val.startsWith("eyJ")) {
-      const found = inspectMalformedJwtToken(val, true);
-      if (found) return found;
+    const firstDot = val.indexOf(".");
+    if (
+      firstDot < 0 ||
+      val.indexOf(".", firstDot + 1) < 0 ||
+      !jwtTokenHintRe.test(val)
+    ) {
+      continue;
+    }
+    const name = pair.slice(0, eq).trim();
+    if (name && primarySessionCookieRe.test(name)) {
+      tier0a.push(val);
+      sessionDistinct.add(val);
+    } else if (name && exactSessionCookieRe.test(name)) {
+      tier0b.push(val);
+      sessionDistinct.add(val);
+    } else if (name && sessionCookieHintRe.test(name)) {
+      tier1.push(val);
+      sessionDistinct.add(val);
+    } else {
+      tier2.push(val);
     }
   }
-  return undefined;
+
+  const seenInspected = new Set<string>();
+  let inspected = 0;
+  const inspectHeadTail = (list: readonly string[]): MalformedJwtInfo | undefined => {
+    let lo = 0;
+    let hi = list.length - 1;
+    while (lo <= hi && inspected < MAX_COOKIE_JWT_INSPECT) {
+      const vLo = list[lo]!;
+      if (!seenInspected.has(vLo)) {
+        seenInspected.add(vLo);
+        inspected += 1;
+        const found = inspectMalformedJwtToken(vLo, true);
+        if (found) return found;
+      }
+      if (hi > lo && inspected < MAX_COOKIE_JWT_INSPECT) {
+        const vHi = list[hi]!;
+        if (!seenInspected.has(vHi)) {
+          seenInspected.add(vHi);
+          inspected += 1;
+          const found = inspectMalformedJwtToken(vHi, true);
+          if (found) return found;
+        }
+      }
+      lo += 1;
+      hi -= 1;
+    }
+    return undefined;
+  };
+
+  const primaryHit =
+    inspectHeadTail(tier0a) ?? inspectHeadTail(tier0b) ?? inspectHeadTail(tier1);
+  if (primaryHit) return primaryHit;
+  if (sessionDistinct.size > MAX_COOKIE_JWT_INSPECT) {
+    return FAIL_CLOSED_JWT_INFO;
+  }
+  return inspectHeadTail(tier2);
 }
 
 export function hasLeaseDisqualifyingHeaders(
@@ -509,7 +654,15 @@ export function hasLeaseDisqualifyingHeaders(
     if (trustProxy && proxyToleratedLeaseHeaders.has(name)) continue;
     if (headers.has(name)) return true;
   }
-  if (hasMalformedBearerJwt(headers.get("authorization"))) return true;
+  if (findMalformedAuthHeaderJwt(headers.get("authorization"), false) !== undefined) {
+    return true;
+  }
+  if (findMalformedAuthHeaderJwt(headers.get("x-auth-token"), true) !== undefined) {
+    return true;
+  }
+  if (findMalformedAuthHeaderJwt(headers.get("x-session-token"), true) !== undefined) {
+    return true;
+  }
   if (findMalformedCookieJwt(headers.get("cookie")) !== undefined) return true;
   return false;
 }
@@ -648,6 +801,10 @@ function redactAuthorization(raw: string): string {
     }
     return `Bearer ${headerSeg}.redacted.${digest}`;
   }
+  const malformed = findMalformedAuthHeaderJwt(trimmed, false);
+  if (malformed) {
+    return `Bearer ${malformed.headerSeg}.redacted.${malformed.hasSig ? digest : ""}`;
+  }
   return `Redacted ${digest}`;
 }
 
@@ -708,8 +865,12 @@ function redactCookie(
   }
   const malformedJwt = findMalformedCookieJwt(raw);
   if (malformedJwt) {
+    const safeHeader =
+      malformedJwt.headerSeg.length >= 14
+        ? malformedJwt.headerSeg
+        : FAIL_CLOSED_JWT_INFO.headerSeg;
     out.push(
-      `_lk_jwt=${malformedJwt.headerSeg}.e30.${malformedJwt.hasSig ? "redacted" : ""}`,
+      `_lk_jwt=${safeHeader}.e30.${malformedJwt.hasSig ? "redacted" : ""}`,
     );
   }
   return out.length > 0 ? out.join("; ") : undefined;
@@ -775,6 +936,20 @@ export function buildSanitizedHeaders(
     out["x-api-key"] = `redacted:${sha256Hex(apiKey.trim(), 16)}`;
   }
 
+  for (const jwtHdrName of ["x-auth-token", "x-session-token"] as const) {
+    const rawVal = headers.get(jwtHdrName);
+    if (!rawVal) continue;
+    const malformed = findMalformedAuthHeaderJwt(rawVal, true);
+    if (malformed) {
+      const digest = sha256Hex(rawVal.trim(), 16);
+      const safeHeader =
+        malformed.headerSeg.length >= 14
+          ? malformed.headerSeg
+          : FAIL_CLOSED_JWT_INFO.headerSeg;
+      out[jwtHdrName] = `${safeHeader}.redacted.${malformed.hasSig ? digest : ""}`;
+    }
+  }
+
   if (!out["authorization"] && !out["x-api-key"] && !out["cookie"]) {
     let staticPairs: string[] | undefined;
     let sigNames: string[] | undefined;
@@ -817,6 +992,14 @@ export function extractOpaqueIds(text: string): string[] {
   for (const match of text.matchAll(jsonNumericIdRe)) {
     const id = match[1];
     if (id) found.add(id);
+    if (found.size >= 64) return [...found];
+  }
+  for (const match of text.matchAll(jsonHexIdRe)) {
+    const key = match[1];
+    const id = match[2];
+    if (key && id && !sensitiveEntityIdKeyRe.test(key)) {
+      found.add(id.toLowerCase());
+    }
     if (found.size >= 64) return [...found];
   }
   for (const match of text.matchAll(linkNumericIdRe)) {

@@ -1404,6 +1404,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
         idCheckMode,
         now,
         allowPublicHighEntropy,
+        norm.template,
       );
       localIdHint = idEval.hint;
 
