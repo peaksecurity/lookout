@@ -69,7 +69,7 @@ const sensitiveDynamicLeafExtRe =
 const safeDynamicLeafExtRe = /\.([a-z][a-z0-9]{1,9})$/i;
 const sensitiveLeafNameRe =
   /^(?:(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts|passwd|shadow|local_settings)(?:$|[^a-z0-9])|(?:production|settings|config|secrets?)(?:$|[^a-z0-9_-]))/i;
-const userTitleLeafRe = /[\s:()[\]—–]|[^\x20-\x7e]/;
+const userTitleLeafRe = /[\s:()[\]]|[^\x20-\x7e]/;
 
 function trimTrailingProbeChars(path: string): string {
   let out = invisibleFormatCharRe.test(path)

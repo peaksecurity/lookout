@@ -148,7 +148,7 @@ export default {
 
 function runInit(cwd: string): void {
   const det = detectProject(cwd);
-  console.log(`Lookout setup — detected runtime: ${det.framework}`);
+  console.log(`Lookout setup - detected runtime: ${det.framework}`);
   console.log("");
   if (!det.hasPackageInstalled) {
     console.log("1. Install the SDK:");
@@ -163,7 +163,7 @@ function runInit(cwd: string): void {
     console.log(`${det.hasPackageInstalled ? "2" : "3"}. Set LOOKOUT_API_KEY in your runtime environment (start with an observe key, then swap to enforce).`);
     console.log("");
   }
-  console.log("Optional hints (only add if needed — Lookout auto-learns routes and canary traps by default):");
+  console.log("Optional hints (only add if needed - Lookout auto-learns routes and canary traps by default):");
   if (det.suggestedAuthCookies.length > 0) {
     console.log(`  - authCookies: ${JSON.stringify(det.suggestedAuthCookies)}`);
   } else {
