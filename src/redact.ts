@@ -99,7 +99,7 @@ const opaqueIdRe =
   /\b(?:(?:usr|user|org|tenant|inv|invoice|proj|project|doc|file|job|exp|ord|order|acct|cust|team|ws|wh|thr|thread|msg|tkt)_[a-z0-9-]{1,48}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi;
 
 const jsonNumericIdRe =
-  /"(?:id|[a-z0-9_]*_id|[a-z0-9]+Id)"\s*:\s*"?([1-9]\d{0,11})"?/gi;
+  /"(?:id|[a-z0-9_]*_id|[a-z0-9]+Id)"\s*:\s*(?:"([1-9]\d{0,11})"|([1-9]\d{0,11})(?=[\s,}\]]|$))/gi;
 
 const jsonHexIdRe =
   /"(_?id|[a-z0-9_]*_id|[a-z0-9]+Id)"\s*:\s*"([0-9a-f]{16,24})"/gi;
@@ -404,7 +404,10 @@ const maliciousJwtKidRe =
 const jwtHeaderHintPattern =
   "(?:ey[AIJKL]|ew[ko0]|IHs|C[Xn]s|DXs|(?:IC|CS|Ci|DS)[AB]|(?:IA|CQ|Cg|DQ)[klop01])";
 const jwtTokenHintRe = new RegExp(
-  `\\b(?:${jwtHeaderHintPattern}[A-Za-z0-9_-]{9,}|e30)\\.[A-Za-z0-9_-]{2,}\\.`,
+  `\\b(?:${jwtHeaderHintPattern}[A-Za-z0-9_-]{9,}={0,2}|e30={0,2})\\.[A-Za-z0-9_-]{2,}={0,2}\\.`,
+);
+const jwtAuthTokenHintRe = new RegExp(
+  `\\b(?:${jwtHeaderHintPattern}[A-Za-z0-9_-]{9,}={0,2}|e30={0,2})\\.[A-Za-z0-9_-]*={0,2}\\.`,
 );
 const tokenPctRe =
   /%(09|20|2[bBdDeEfF]|3[0-9aA]|4[1-9a-fA-F]|5[0-9aAfF]|6[1-9a-fA-F]|7[0-9aA])/g;
@@ -445,14 +448,14 @@ function inspectMalformedJwtToken(
     .trim();
   const parts = token.split(".");
   if (parts.length !== 3) return undefined;
-  const headerSeg = parts[0]!;
+  const rawHeaderSeg = parts[0]!;
   const payloadSeg = parts[1]!;
   const sigSeg = parts[2]!.trim();
-  if (
-    headerSeg.length < 2 ||
-    headerSeg.length > 2_048 ||
-    !/^[A-Za-z0-9_-]+$/.test(headerSeg)
-  ) {
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(rawHeaderSeg)) {
+    return undefined;
+  }
+  const headerSeg = rawHeaderSeg.replace(/=+$/, "");
+  if (headerSeg.length < 2 || headerSeg.length > 2_048) {
     return undefined;
   }
   const headerJson = decodeBase64UrlUtf8(headerSeg);
@@ -520,7 +523,7 @@ function findMalformedAuthHeaderJwt(
     return inspectMalformedJwtToken(rawAuth, fromCookie);
   }
   const authScan = rawAuth.length > 32_768 ? rawAuth.slice(0, 32_768) : rawAuth;
-  if (!jwtTokenHintRe.test(authScan)) return undefined;
+  if (!jwtAuthTokenHintRe.test(authScan)) return undefined;
   const parts: string[] = [];
   const distinctJwtParts = new Set<string>();
   for (const seg of authScan.split(",")) {
@@ -529,7 +532,7 @@ function findMalformedAuthHeaderJwt(
     if (
       firstDot < 0 ||
       trimmed.indexOf(".", firstDot + 1) < 0 ||
-      !jwtTokenHintRe.test(trimmed)
+      !jwtAuthTokenHintRe.test(trimmed)
     ) {
       continue;
     }
@@ -577,7 +580,7 @@ function findMalformedCookieJwt(rawCookie: string | null): MalformedJwtInfo | un
   const tier0b: string[] = [];
   const tier1: string[] = [];
   const tier2: string[] = [];
-  const sessionDistinct = new Set<string>();
+  const distinctJwtVals = new Set<string>();
 
   for (const pair of cookieScan.split(";")) {
     const eq = pair.indexOf("=");
@@ -594,16 +597,14 @@ function findMalformedCookieJwt(rawCookie: string | null): MalformedJwtInfo | un
     ) {
       continue;
     }
+    distinctJwtVals.add(val);
     const name = pair.slice(0, eq).trim();
     if (name && primarySessionCookieRe.test(name)) {
       tier0a.push(val);
-      sessionDistinct.add(val);
     } else if (name && exactSessionCookieRe.test(name)) {
       tier0b.push(val);
-      sessionDistinct.add(val);
     } else if (name && sessionCookieHintRe.test(name)) {
       tier1.push(val);
-      sessionDistinct.add(val);
     } else {
       tier2.push(val);
     }
@@ -637,13 +638,16 @@ function findMalformedCookieJwt(rawCookie: string | null): MalformedJwtInfo | un
     return undefined;
   };
 
-  const primaryHit =
-    inspectHeadTail(tier0a) ?? inspectHeadTail(tier0b) ?? inspectHeadTail(tier1);
-  if (primaryHit) return primaryHit;
-  if (sessionDistinct.size > MAX_COOKIE_JWT_INSPECT) {
+  const hit =
+    inspectHeadTail(tier0a) ??
+    inspectHeadTail(tier0b) ??
+    inspectHeadTail(tier1) ??
+    inspectHeadTail(tier2);
+  if (hit) return hit;
+  if (distinctJwtVals.size > MAX_COOKIE_JWT_INSPECT) {
     return FAIL_CLOSED_JWT_INFO;
   }
-  return inspectHeadTail(tier2);
+  return undefined;
 }
 
 export function hasLeaseDisqualifyingHeaders(
@@ -657,10 +661,10 @@ export function hasLeaseDisqualifyingHeaders(
   if (findMalformedAuthHeaderJwt(headers.get("authorization"), false) !== undefined) {
     return true;
   }
-  if (findMalformedAuthHeaderJwt(headers.get("x-auth-token"), true) !== undefined) {
+  if (findMalformedAuthHeaderJwt(headers.get("x-auth-token"), false) !== undefined) {
     return true;
   }
-  if (findMalformedAuthHeaderJwt(headers.get("x-session-token"), true) !== undefined) {
+  if (findMalformedAuthHeaderJwt(headers.get("x-session-token"), false) !== undefined) {
     return true;
   }
   if (findMalformedCookieJwt(headers.get("cookie")) !== undefined) return true;
@@ -732,7 +736,10 @@ const nonSessionCookieRe =
 function decodeBase64UrlUtf8(segment: string): string | undefined {
   if (!segment || segment.length > 8_192) return undefined;
   try {
-    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const normalized = segment
+      .replace(/=+$/, "")
+      .replace(/-/g, "+")
+      .replace(/_/g, "/");
     const pad = normalized.length % 4;
     const padded = pad === 0 ? normalized : normalized + "=".repeat(4 - pad);
     const binary = atob(padded);
@@ -783,11 +790,11 @@ function extractJwtPrincipalMaterial(payloadSegment: string): string | undefined
 function redactAuthorization(raw: string): string {
   const trimmed = raw.trim();
   const digest = sha256Hex(trimmed, 16);
-  const bearerMatch = /^bearer\s+([A-Za-z0-9_-]{2,2048})\.([A-Za-z0-9_-]*)\.([A-Za-z0-9_-]*)$/i.exec(
+  const bearerMatch = /^bearer\s+([A-Za-z0-9_-]{2,2048}={0,2})\.([A-Za-z0-9_-]*={0,2})\.([A-Za-z0-9_-]*={0,2})$/i.exec(
     trimmed,
   );
   if (bearerMatch?.[1]) {
-    const headerSeg = bearerMatch[1];
+    const headerSeg = bearerMatch[1].replace(/=+$/, "");
     const payloadSeg = bearerMatch[2] ?? "";
     const sigSeg = bearerMatch[3] ?? "";
     if (sigSeg.length === 0) {
@@ -939,7 +946,7 @@ export function buildSanitizedHeaders(
   for (const jwtHdrName of ["x-auth-token", "x-session-token"] as const) {
     const rawVal = headers.get(jwtHdrName);
     if (!rawVal) continue;
-    const malformed = findMalformedAuthHeaderJwt(rawVal, true);
+    const malformed = findMalformedAuthHeaderJwt(rawVal, false);
     if (malformed) {
       const digest = sha256Hex(rawVal.trim(), 16);
       const safeHeader =
@@ -990,7 +997,7 @@ export function extractOpaqueIds(text: string): string[] {
     if (found.size >= 64) return [...found];
   }
   for (const match of text.matchAll(jsonNumericIdRe)) {
-    const id = match[1];
+    const id = match[1] ?? match[2];
     if (id) found.add(id);
     if (found.size >= 64) return [...found];
   }
