@@ -12,6 +12,7 @@ import {
   screenHeadersAndQuery,
 } from "./gate";
 import { sha256Hex } from "./hash";
+import { createRequestSampler, type RequestSampling } from "./sampling";
 import type {
   ClientCapabilities,
   EvaluateWireRequest,
@@ -95,6 +96,8 @@ export interface LookoutConfig {
   readonly enabled?: boolean | (() => boolean) | undefined;
   /** Custom Fetch implementation (e.g. Cloudflare Service Binding or test harness). */
   readonly fetch?: ((input: string | URL | Request, init?: RequestInit) => Promise<Response>) | undefined;
+  /** Origin request metadata. Defaults to local logging at rate 1. Set rate 0 to disable. */
+  readonly requestSampling?: RequestSampling | undefined;
   /** Optional hook notified asynchronously (deduped per peer IP) on canary traps and high-confidence blocks. */
   readonly onAlert?: ((event: LookoutAlertEvent) => void | Promise<void>) | undefined;
   /** Optional Slack/webhook URL notified asynchronously (deduped per peer IP) on canary traps and high-confidence blocks. */
@@ -404,6 +407,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
               : undefined,
         }
       : undefined;
+  const sampleRequest = createRequestSampler(config.requestSampling);
   const localCacheEnabled = config.localCache ?? true;
   const edgeCacheEnabled = config.edgeCache ?? true;
   const fetchImpl = config.fetch ?? ((input, init) => fetch(input, init));
@@ -1747,6 +1751,7 @@ export function createLookoutClient(config: LookoutConfig): LookoutClient {
     response: Response,
     waitUntil?: (promise: Promise<unknown>) => void,
   ): Promise<Response> {
+    sampleRequest?.(_request, evaluation, response.status, waitUntil);
     const isWebSocketUpgrade = response.status === 101;
     const contentType = response.headers.get("content-type") ?? "";
     const lowerCt = contentType.toLowerCase();

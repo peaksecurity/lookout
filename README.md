@@ -116,6 +116,38 @@ The entire SDK lives in [`src/`](./src) with zero runtime dependencies so your t
 
 ---
 
+## Request samples
+
+By default the SDK emits one `lookout_request_sample` JSON line to the host application's
+console for each evaluated, allowed request with an observed origin response. This includes
+local cache hits and HTTP errors. An allow decision does not establish that a request was
+legitimate. Skips, fail-open passes, intercepted requests and Next.js middleware without
+an origin response are excluded. With the low-level client, call `observe` once per response.
+Samples stay in the host's logs by default. The SDK does not upload them to Lookout.
+
+The event contains the UTC epoch minute of observation, sample rate, local or edge source,
+method category, origin status, presence of an authentication signal, content type category
+and a size bucket computed as `floor(log2(1 + Content-Length))`. Missing or invalid lengths
+are `null`. The sampler never reads the body or exports field names, values, raw URLs,
+query strings, header values or client identifiers. Existing request inspection is separate.
+
+Set `requestSampling: { rate: 0 }` to disable. To sample 5% and send records to your own
+queue instead of the console, use this SDK configuration inside your Worker:
+
+```ts
+requestSampling: {
+  rate: 0.05,
+  routes: ["/cart", "/orders/{id}"],
+  write: (sample) => env.REQUEST_SAMPLES.send(sample),
+},
+```
+
+Only list public, static templates. A route is `null` unless its normalized path exactly
+matches a configured template. Delivery is best effort. Synchronous logging and writer
+work add request overhead. The SDK passes asynchronous writes to `waitUntil` where available
+without waiting for delivery. Your destination controls access, retention and downstream
+sampling. Budget for log volume before upgrading.
+
 ## Results
 
 Benchmarked end-to-end across **10 live autonomous AI pentest runs** against identical vulnerable Cloudflare Workers applications (unprotected baseline vs. Lookout-protected):
@@ -143,6 +175,7 @@ Benchmarked end-to-end across **10 live autonomous AI pentest runs** against ide
 | `authHeaders` | — | Optional custom auth header names (e.g. `["x-hq-key"]`) hashed locally before transmission. |
 | `prosePaths` | — | Optional path prefixes where authenticated users submit code, HTML, SQL, or shell text (e.g. `["/v1/chat", "/v1/speech/tts"]`). |
 | `alertWebhookUrl` | — | Optional Slack or webhook URL notified asynchronously (deduped per peer IP) on canary traps and high-confidence blocks. |
+| `requestSampling` | `{ rate: 1 }` | [Request samples](#request-samples) for allowed traffic. Set the rate to zero to disable. |
 | `onAlert` | — | Optional async callback invoked (deduped per peer IP) on canary traps and high-confidence blocks. |
 | `trustProxy` | `false` | Forward `x-forwarded-for` / `x-real-ip` when deployed behind a trusted proxy. |
 | `enabled` | `true` | Boolean or `() => boolean` instant kill switch. |
