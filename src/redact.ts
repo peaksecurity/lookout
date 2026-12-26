@@ -753,23 +753,40 @@ function decodeBase64UrlUtf8(segment: string): string | undefined {
   }
 }
 
-function extractJwtPrincipalMaterial(payloadSegment: string): string | undefined {
+function extractJwtPrincipal(
+  payloadSegment: string,
+): { readonly kind: "sub" | "anon"; readonly material?: string | undefined } | undefined {
   const decoded = decodeBase64UrlUtf8(payloadSegment);
   if (!decoded) return undefined;
   try {
-    const parsed = JSON.parse(decoded) as Record<string, unknown>;
+    const parsed = JSON.parse(decoded.replace(/^\uFEFF/, "")) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return undefined;
     }
+    const isAnonymousGuest =
+      parsed.anon === true ||
+      parsed.is_anonymous === true ||
+      parsed.isAnonymous === true ||
+      parsed.anonymous === true ||
+      (typeof parsed.email === "string" && /@anon\.invalid$/i.test(parsed.email.trim()));
     const iss = typeof parsed.iss === "string" ? parsed.iss.trim() : "";
+    let material: string | undefined;
     for (const key of JWT_PRINCIPAL_CLAIMS) {
       const val = parsed[key];
       if (typeof val === "string" && val.trim().length > 0) {
-        return `${iss}\0${key}=${val.trim()}`;
+        material = `${iss}\0${key}=${val.trim()}`;
+        break;
       }
       if (typeof val === "number" && Number.isFinite(val)) {
-        return `${iss}\0${key}=${val}`;
+        material = `${iss}\0${key}=${val}`;
+        break;
       }
+    }
+    if (isAnonymousGuest) {
+      return { kind: "anon", material };
+    }
+    if (material) {
+      return { kind: "sub", material };
     }
   } catch {
     return undefined;
@@ -785,7 +802,9 @@ function extractJwtPrincipalMaterial(payloadSegment: string): string | undefined
  * For signed JWTs that carry a standard subject claim (`sub` or equivalent),
  * the one-way digest is derived from the subject and issuer so short-lived
  * access-token refreshes preserve a stable principal fingerprint without
- * revealing any claim values.
+ * revealing any claim values. Anonymous guest JWTs (`anon`, `is_anonymous`,
+ * `isAnonymous`, `anonymous`, or `*@anon.invalid`) emit `.anon.<hex>` so
+ * Lookout Edge keeps guest sessions distinct from signed-in accounts.
  */
 function redactAuthorization(raw: string): string {
   const trimmed = raw.trim();
@@ -801,9 +820,11 @@ function redactAuthorization(raw: string): string {
       return `Bearer ${headerSeg}.redacted.`;
     }
     if (payloadSeg.length > 0) {
-      const principal = extractJwtPrincipalMaterial(payloadSeg);
+      const principal = extractJwtPrincipal(payloadSeg);
       if (principal) {
-        return `Bearer ${headerSeg}.sub.${sha256Hex(principal, 16)}`;
+        const tag = principal.kind;
+        const hash = principal.material ? sha256Hex(principal.material, 16) : digest;
+        return `Bearer ${headerSeg}.${tag}.${hash}`;
       }
     }
     return `Bearer ${headerSeg}.redacted.${digest}`;
